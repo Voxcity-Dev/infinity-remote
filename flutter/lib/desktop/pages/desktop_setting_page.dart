@@ -434,20 +434,29 @@ class _GeneralState extends State<_General> {
   // Com o computador numa empresa, trocar de empresa só em Segurança (desbloqueada).
   Widget infinityChave() {
     final naEmpresa = infinityComputadorNaEmpresa();
+    final temChave = infinityTemChave();
+    final temErro = !naEmpresa && infinityErro().isNotEmpty;
     return _Card(title: 'infinity-chave-titulo', children: [
       Text(
         infinityEstadoDaChave(),
-        style: const TextStyle(fontSize: 13),
+        style: TextStyle(
+          fontSize: 13,
+          color: temErro ? Theme.of(context).colorScheme.error : null,
+        ),
       ).marginOnly(left: _kContentHMargin),
       if (naEmpresa)
         Text(
           translate('infinity-chave-trocar-dica'),
           style: TextStyle(fontSize: 12, color: disabledTextColor(context, false)),
         ).marginOnly(left: _kContentHMargin, top: 4)
-      else
+      else ...[
         _Button(
-            infinityTemChave() ? 'infinity-chave-trocar' : 'infinity-chave-colar',
+            temChave ? 'infinity-chave-trocar' : 'infinity-chave-colar',
             () => infinityPedirChave(depois: () => setState(() {}))),
+        if (temChave)
+          _Button('infinity-tentar-novamente',
+              () => infinityTentarNovamente(depois: () => setState(() {}))),
+      ],
     ]);
   }
 

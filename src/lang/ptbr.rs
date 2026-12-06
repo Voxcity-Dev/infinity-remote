@@ -799,5 +799,21 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("infinity-encerrar-sem-anotar", "Encerrar sem anotar"),
         ("infinity-o-que-foi-feito-enviado", "Anotado no atendimento."),
         ("infinity-falha-envio", "Não deu para enviar agora. Tente de novo ou encerre sem anotar."),
+        // Infinity Remote: diagnóstico e reenvio de pareamento
+        ("infinity-tentar-novamente", "Tentar novamente"),
+        ("infinity-tentando-novamente", "Tentando conectar ao Infinity…"),
+        ("infinity-erro-chave-invalida", "A chave da empresa não foi reconhecida ou foi trocada. Copie a chave atual no Infinity e cole novamente."),
+        ("infinity-erro-servico-desligado", "O Infinity Remote está desligado para esta empresa no Infinity."),
+        ("infinity-erro-convite-invalido", "O convite de atendimento não foi reconhecido. Peça um novo link ao técnico."),
+        ("infinity-erro-convite-usado", "Este convite já foi usado em um computador. Peça um novo link ao técnico se precisar."),
+        ("infinity-erro-convite-expirado", "Este convite expirou ou o atendimento foi encerrado. Peça um novo link ao técnico."),
+        ("infinity-erro-convite-cancelado", "Este convite foi cancelado. Peça um novo link ao técnico se precisar."),
+        ("infinity-erro-id-em-uso", "Este código já está em uso em outro computador na empresa. Remova o antigo no Infinity ou gere um novo ID."),
+        ("infinity-erro-dispositivo-ja-cadastrado", "Este computador já está cadastrado no Infinity. Remova-o primeiro em Infinity Remote › Computadores para parear de novo com a chave, ou use um convite de atendimento."),
+        ("infinity-erro-segredo-invalido", "A autenticação deste computador não bate com o cadastro no Infinity. Remova-o em Infinity Remote › Computadores e cole a chave novamente."),
+        ("infinity-erro-dispositivo-removido", "Este computador foi removido no Infinity. Cole a chave da empresa novamente se quiser reconectá-lo."),
+        ("infinity-erro-sem-conexao", "Não foi possível falar com o Infinity agora. Verifique a internet ou clique em Tentar novamente."),
+        ("infinity-erro-erro-servidor", "O Infinity não respondeu como esperado agora. Tente novamente em instantes."),
+        ("infinity-erro-generico", "Não foi possível ligar este computador ao Infinity agora. Verifique a chave e tente novamente."),
     ].iter().cloned().collect();
 }

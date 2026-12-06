@@ -799,5 +799,21 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("infinity-encerrar-sem-anotar", "Cerrar sin anotar"),
         ("infinity-o-que-foi-feito-enviado", "Anotado en la atención."),
         ("infinity-falha-envio", "No se pudo enviar ahora. Inténtelo de nuevo o cierre sin anotar."),
+        // Infinity Remote: diagnóstico y reintento de emparejamiento
+        ("infinity-tentar-novamente", "Intentar de nuevo"),
+        ("infinity-tentando-novamente", "Intentando conectar a Infinity…"),
+        ("infinity-erro-chave-invalida", "La clave de la empresa no fue reconocida o fue cambiada. Copie la clave actual en Infinity y péguela nuevamente."),
+        ("infinity-erro-servico-desligado", "Infinity Remote está desactivado para esta empresa en Infinity."),
+        ("infinity-erro-convite-invalido", "No se reconoció la invitación de atención. Pida un nuevo enlace al técnico."),
+        ("infinity-erro-convite-usado", "Esta invitación ya se usó en un equipo. Pida un nuevo enlace al técnico si lo necesita."),
+        ("infinity-erro-convite-expirado", "Esta invitación venció o la atención se cerró. Pida un nuevo enlace al técnico."),
+        ("infinity-erro-convite-cancelado", "Esta invitación fue cancelada. Pida un nuevo enlace al técnico si lo necesita."),
+        ("infinity-erro-id-em-uso", "Este código ya está en uso por otro equipo en la empresa. Elimine el anterior en Infinity o genere un nuevo ID."),
+        ("infinity-erro-dispositivo-ja-cadastrado", "Este equipo ya está registrado en Infinity. Elimínelo primero en Infinity Remote › Computadoras para vincularlo de nuevo con la clave, o use una invitación de ticket."),
+        ("infinity-erro-segredo-invalido", "La autenticación de este equipo no coincide con Infinity. Elimínelo en Infinity Remote › Computadoras y pegue la clave nuevamente."),
+        ("infinity-erro-dispositivo-removido", "Este equipo fue eliminado en Infinity. Pegue la clave de la empresa nuevamente si desea volver a conectarlo."),
+        ("infinity-erro-sem-conexao", "No se pudo contactar con Infinity ahora. Verifique la conexión a internet o haga clic en Intentar de nuevo."),
+        ("infinity-erro-erro-servidor", "Infinity no respondió como se esperaba ahora. Inténtelo de nuevo en unos instantes."),
+        ("infinity-erro-generico", "No se pudo vincular este equipo a Infinity ahora. Verifique la clave e inténtelo de nuevo."),
     ].iter().cloned().collect();
 }

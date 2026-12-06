@@ -314,5 +314,21 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("infinity-encerrar-sem-anotar", "Close without a note"),
         ("infinity-o-que-foi-feito-enviado", "Added to the support summary."),
         ("infinity-falha-envio", "Couldn't send it now. Try again or close without a note."),
+        // Infinity Remote: pairing diagnostics & retry
+        ("infinity-tentar-novamente", "Try again"),
+        ("infinity-tentando-novamente", "Trying to connect to Infinity…"),
+        ("infinity-erro-chave-invalida", "The company key was not recognized or was rotated. Copy the current key from Infinity and paste it again."),
+        ("infinity-erro-servico-desligado", "Infinity Remote is disabled for this company in Infinity."),
+        ("infinity-erro-convite-invalido", "This support invitation is not recognized. Ask the technician for a new link."),
+        ("infinity-erro-convite-usado", "This invitation was already used on a computer. Ask the technician for a new link if needed."),
+        ("infinity-erro-convite-expirado", "This invitation expired or the ticket was closed. Ask the technician for a new link."),
+        ("infinity-erro-convite-cancelado", "This invitation was canceled. Ask the technician for a new link if needed."),
+        ("infinity-erro-id-em-uso", "This ID is already used by another computer in the company. Remove the old one in Infinity or generate a new ID."),
+        ("infinity-erro-dispositivo-ja-cadastrado", "This computer is already registered in Infinity. Remove it under Infinity Remote › Computers before re-pairing with the key, or use a ticket invitation."),
+        ("infinity-erro-segredo-invalido", "This computer's authentication does not match Infinity. Remove it under Infinity Remote › Computers and paste the key again."),
+        ("infinity-erro-dispositivo-removido", "This computer was removed in Infinity. Paste the company key again if you want to reconnect it."),
+        ("infinity-erro-sem-conexao", "Could not reach Infinity right now. Check your internet connection or click Try again."),
+        ("infinity-erro-erro-servidor", "Infinity returned an unexpected error. Please try again in a moment."),
+        ("infinity-erro-generico", "Could not link this computer to Infinity right now. Check the key and try again."),
     ].iter().cloned().collect();
 }

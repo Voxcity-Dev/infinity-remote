@@ -216,8 +216,10 @@ jobs:
 
       - name: Build msi
         run: |
+          Copy-Item -Path ./rustdesk -Destination ./rustdesk-msi -Recurse -Force
+          Move-Item -Path "./rustdesk-msi/rustdesk.exe" -Destination "./rustdesk-msi/Infinity Remote.exe" -Force
           pushd ./res/msi
-          python preprocess.py --arp -d ../../rustdesk
+          python preprocess.py --arp --app-name "Infinity Remote" --manufacturer "VoxCity" -d ../../rustdesk-msi
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1

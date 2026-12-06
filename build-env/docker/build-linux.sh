@@ -49,6 +49,9 @@ fi
 step "cargo build (hwcodec,flutter,unix-file-copy-paste)"
 cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste --release
 
+step "cargo test (infinity::test)"
+cargo test --release --locked --lib --features hwcodec,flutter,unix-file-copy-paste infinity::test -- --nocapture
+
 step "flutter build linux + .deb"
 python3 ./build.py --flutter --skip-cargo
 

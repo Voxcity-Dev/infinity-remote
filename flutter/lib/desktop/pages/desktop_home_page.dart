@@ -50,7 +50,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
-  // Infinity Remote: o "Ligado a <empresa>" mostrado agora (vazio = fora de empresa).
+  // Infinity Remote: estado de pareamento mostrado agora (empresa, chave, erro).
   String _infinityLigadoA = '';
   bool isCardClosed = false;
 
@@ -709,9 +709,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       // Infinity Remote: o consentimento "acesso sem alguém aqui", uma vez, quando o
       // computador entra numa empresa.
       infinityTalvezPerguntarConsentimento();
-      // "Ligado a <empresa>": redesenha quando o computador entra, sai ou o nome muda.
+      // "Ligado a <empresa>" / aviso / erro: redesenha quando qualquer parte muda.
       final ligadoA =
-          infinityComputadorNaEmpresa() ? infinityEmpresa() : '';
+          '${infinityComputadorNaEmpresa()}|${infinityEmpresa()}|${infinityTemChave()}|${infinityErro()}';
       if (ligadoA != _infinityLigadoA) {
         _infinityLigadoA = ligadoA;
         setState(() {});

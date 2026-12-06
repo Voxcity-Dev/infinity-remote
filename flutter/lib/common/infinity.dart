@@ -43,6 +43,8 @@ const kInfinityOpcaoTrocaDeChave = 'infinity-chave-troca';
 const kInfinityOpcaoLocalAvisoChave = 'infinity-aviso-chave-dispensado';
 
 const kInfinityOpcaoEmpresa = 'infinity-empresa';
+const kInfinityOpcaoErro = 'infinity-erro';
+const kInfinityOpcaoTentarAgora = 'infinity-tentar-agora';
 const kInfinityOpcaoSemNinguem = 'infinity-acesso-sem-ninguem';
 // O nome da empresa que a pessoa viu ao responder (src/infinity.rs, OPCAO_SEM_NINGUEM_EMPRESA).
 const kInfinityOpcaoSemNinguemEmpresa = 'infinity-acesso-sem-ninguem-empresa';
@@ -393,10 +395,55 @@ bool infinityChaveValida(String s) => _reChave.hasMatch(s.trim());
 bool infinityTemChave() =>
     infinityChaveValida(bind.mainGetOptionSync(key: kInfinityOpcaoChave));
 
+/// Último código de erro de pareamento gravado pelo serviço, ou vazio.
+String infinityErro() =>
+    bind.mainGetOptionSync(key: kInfinityOpcaoErro).trim();
+
+const _kErrosConhecidos = <String>{
+  'chave-invalida',
+  'servico-desligado',
+  'convite-invalido',
+  'convite-usado',
+  'convite-expirado',
+  'convite-cancelado',
+  'id-em-uso',
+  'dispositivo-ja-cadastrado',
+  'segredo-invalido',
+  'dispositivo-removido',
+  'sem-conexao',
+  'erro-servidor',
+};
+
+/// Mensagem legível para o código de erro devolvido pelo Infinity ou pelo serviço.
+String infinityMensagemDoErro(String codigo) {
+  final c = codigo.trim().toLowerCase();
+  if (_kErrosConhecidos.contains(c)) {
+    return translate('infinity-erro-$c');
+  }
+  return translate('infinity-erro-generico');
+}
+
+/// Força o serviço a reenviar o sysinfo na hora (sem esperar o backoff de 120 s).
+Future<void> infinityTentarNovamente({VoidCallback? depois}) async {
+  await bind.mainSetOption(
+      key: kInfinityOpcaoTentarAgora,
+      value: DateTime.now().millisecondsSinceEpoch.toString());
+  showToast(translate('infinity-tentando-novamente'));
+  depois?.call();
+}
+
 /// O texto do estado da chave, para Configurações.
 String infinityEstadoDaChave() {
   if (infinityComputadorNaEmpresa()) {
+    final empresa = infinityEmpresa();
+    if (empresa.isNotEmpty) {
+      return translate('infinity-ligado-a').replaceAll('{empresa}', empresa);
+    }
     return translate('infinity-chave-estado-ligado');
+  }
+  final erro = infinityErro();
+  if (erro.isNotEmpty) {
+    return infinityMensagemDoErro(erro);
   }
   if (infinityTemChave()) {
     return translate('infinity-chave-estado-aguardando');
@@ -427,6 +474,11 @@ Future<void> infinityPedirChave({bool troca = false, VoidCallback? depois}) asyn
       await bind.mainSetOption(
           key: troca ? kInfinityOpcaoTrocaDeChave : kInfinityOpcaoChave,
           value: chave);
+      await bind.mainSetOption(
+          key: kInfinityOpcaoTentarAgora,
+          value: DateTime.now().millisecondsSinceEpoch.toString());
+      await bind.mainSetLocalOption(
+          key: kInfinityOpcaoLocalAvisoChave, value: '');
       controller.clear();
       close();
       showToast(translate('infinity-chave-gravada'));
@@ -487,16 +539,102 @@ Future<void> infinityPedirChave({bool troca = false, VoidCallback? depois}) asyn
   controller.dispose();
 }
 
-/// Aviso da janela principal: o computador ainda não está numa empresa e não tem chave.
-/// Some quando a chave é gravada, quando o computador entra (convite) ou se dispensado.
+String _erroDispensadoNaSessao = '';
+
+/// Aviso da janela principal: mostra erro de pareamento, espera pela confirmação ou o
+/// convite para colar a chave da empresa enquanto o computador não está numa.
 Widget infinityAvisoDaChave(BuildContext context, VoidCallback atualizar) {
-  if (bind.isOutgoingOnly() ||
-      infinityTemChave() ||
-      infinityComputadorNaEmpresa() ||
-      bind.mainGetLocalOption(key: kInfinityOpcaoLocalAvisoChave) == 'Y') {
+  if (bind.isOutgoingOnly() || infinityComputadorNaEmpresa()) {
     return const Offstage();
   }
   final cor = Theme.of(context).textTheme.titleLarge?.color;
+  final erro = infinityErro();
+  final temChave = infinityTemChave();
+
+  if (erro.isNotEmpty && (temChave || erro != _erroDispensadoNaSessao)) {
+    final corErro = Theme.of(context).colorScheme.error;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 16, 16, 0),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        border: Border.all(color: corErro.withOpacity(0.6)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Icon(Icons.warning_amber_rounded, size: 16, color: corErro)
+                .marginOnly(right: 6, top: 2),
+            Expanded(
+              child: Text(infinityMensagemDoErro(erro),
+                  style: TextStyle(fontSize: 12, height: 1.4, color: cor)),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 4, children: [
+            if (temChave)
+              ElevatedButton(
+                onPressed: () => infinityTentarNovamente(depois: atualizar),
+                child: Text(translate('infinity-tentar-novamente')),
+              ),
+            ElevatedButton(
+              onPressed: () => infinityPedirChave(depois: atualizar),
+              child: Text(translate(
+                  temChave ? 'infinity-chave-trocar' : 'infinity-chave-colar')),
+            ),
+            if (!temChave)
+              TextButton(
+                onPressed: () {
+                  _erroDispensadoNaSessao = erro;
+                  atualizar();
+                },
+                child: Text(translate('infinity-agora-nao')),
+              ),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  if (temChave) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 16, 16, 0),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        border: Border.all(color: MyTheme.accent.withOpacity(0.5)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Icon(Icons.sync, size: 16, color: MyTheme.accent)
+                .marginOnly(right: 6, top: 2),
+            Expanded(
+              child: Text(translate('infinity-chave-estado-aguardando'),
+                  style: TextStyle(fontSize: 12, height: 1.4, color: cor)),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 4, children: [
+            TextButton(
+              onPressed: () => infinityTentarNovamente(depois: atualizar),
+              child: Text(translate('infinity-tentar-novamente')),
+            ),
+            TextButton(
+              onPressed: () => infinityPedirChave(depois: atualizar),
+              child: Text(translate('infinity-chave-trocar')),
+            ),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  if (bind.mainGetLocalOption(key: kInfinityOpcaoLocalAvisoChave) == 'Y') {
+    return const Offstage();
+  }
   return Container(
     margin: const EdgeInsets.fromLTRB(20, 16, 16, 0),
     padding: const EdgeInsets.all(12),

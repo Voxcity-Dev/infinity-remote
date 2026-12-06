@@ -43,6 +43,12 @@ pub const OPCAO_CONVITE: &str = "infinity-convite";
 pub const OPCAO_CONVITE_GASTO: &str = "infinity-convite-gasto";
 /// Nome da empresa, quando o Infinity o manda (cabeçalho `x-infinity-empresa`).
 pub const OPCAO_EMPRESA: &str = "infinity-empresa";
+/// Último código de erro de pareamento devolvido pelo Infinity (cabeçalho `x-infinity-erro`)
+/// ou pelo cliente (`sem-conexao`, `erro-servidor`, `dispositivo-removido`). Só o serviço grava.
+pub const OPCAO_ERRO: &str = "infinity-erro";
+/// Carimbo enviado pela interface ao clicar "Tentar novamente" ou colar a chave de novo:
+/// força o `sync.rs` a reenviar o sysinfo na hora, sem esperar o backoff.
+pub const OPCAO_TENTAR_AGORA: &str = "infinity-tentar-agora";
 /// Consentimento "técnicos da empresa acessam sem alguém aqui": "Y", "N" ou vazio (não perguntado).
 pub const OPCAO_SEM_NINGUEM: &str = "infinity-acesso-sem-ninguem";
 /// O nome da empresa que a pessoa viu ao responder o consentimento. Só vale enquanto for o
@@ -54,6 +60,7 @@ pub const OPCAO_LOCAL_PEDIDO: &str = "infinity-pedido";
 
 pub const CABECALHO_SEGREDO: &str = "x-infinity-segredo";
 pub const CABECALHO_EMPRESA: &str = "x-infinity-empresa";
+pub const CABECALHO_ERRO: &str = "x-infinity-erro";
 const PEDIDO_DE_SEGREDO: &str = "novo";
 
 pub const PREFIXO_SEGREDO: &str = "ird_";
@@ -428,32 +435,118 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
     manter(novas, OPCAO_SEGREDO);
     manter(novas, OPCAO_CONVITE_GASTO);
     manter(novas, OPCAO_EMPRESA);
+    manter(novas, OPCAO_ERRO);
     let gasto = Config::get_option(OPCAO_CONVITE_GASTO);
-    if let Some(c) = novas.get(OPCAO_CONVITE) {
-        if !c.is_empty() && !gasto.is_empty() && sha256_hex(c) == gasto {
+    let mut convite_novo = false;
+    if let Some(c) = novas.get(OPCAO_CONVITE).cloned() {
+        if !c.is_empty() && !gasto.is_empty() && sha256_hex(&c) == gasto {
             novas.remove(OPCAO_CONVITE);
+        } else if !c.is_empty()
+            && token_valido(&c, PREFIXO_CONVITE)
+            && c != Config::get_option(OPCAO_CONVITE)
+        {
+            convite_novo = true;
         }
     }
+    let tentar_atual = Config::get_option(OPCAO_TENTAR_AGORA);
+    let tentar_mudou = novas
+        .get(OPCAO_TENTAR_AGORA)
+        .map_or(false, |v| !v.is_empty() && v != &tentar_atual);
     let troca = novas
         .remove(OPCAO_TROCA_DE_CHAVE)
         .and_then(|c| chave_colada(&c));
     let chave_atual = Config::get_option(OPCAO_CHAVE);
+    let mut limpar_erro_agora = convite_novo || tentar_mudou;
     match troca {
-        Some(nova) if nova != chave_atual.trim() => {
+        Some(nova) if nova != chave_atual.trim() || segredo().is_none() => {
             novas.insert(OPCAO_CHAVE.to_owned(), nova);
             novas.remove(OPCAO_SEGREDO);
             // O nome e o consentimento eram da empresa antiga: na nova, pergunta de novo.
             novas.remove(OPCAO_EMPRESA);
             novas.remove(OPCAO_SEM_NINGUEM);
             novas.remove(OPCAO_SEM_NINGUEM_EMPRESA);
+            limpar_erro_agora = true;
             log::info!("Infinity: chave da empresa trocada; o segredo será pedido de novo");
         }
         _ => {
             if segredo().is_some() {
                 manter(novas, OPCAO_CHAVE);
+            } else if let Some(nova) = novas.get(OPCAO_CHAVE).and_then(|s| chave_colada(s)) {
+                if Some(nova.as_str()) != chave_colada(&chave_atual).as_deref() {
+                    limpar_erro_agora = true;
+                }
             }
         }
     }
+    if limpar_erro_agora {
+        novas.remove(OPCAO_ERRO);
+    }
+}
+
+/// Envia o convite do nome do instalador ao serviço já instalado pela IPC, sem tocar na
+/// config local do usuário com o segredo do serviço.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn enviar_convite_ao_servico(convite: &str) -> ResultType<()> {
+    use crate::ipc::{connect, Data};
+    if !token_valido(convite, PREFIXO_CONVITE) {
+        bail!("Convite fora do formato");
+    }
+    let mut c = connect(1000, "").await?;
+    c.send(&Data::Options(None)).await?;
+    let Some(Data::Options(Some(mut opcoes))) = c.next_timeout(1000).await? else {
+        bail!("O serviço não respondeu");
+    };
+    if opcoes.get(OPCAO_CONVITE_GASTO).map(|s| s.as_str()) == Some(sha256_hex(convite).as_str()) {
+        return Ok(());
+    }
+    opcoes.insert(OPCAO_CONVITE.to_owned(), convite.to_owned());
+    let mut c = connect(1000, "").await?;
+    c.send(&Data::Options(Some(opcoes))).await?;
+    c.next_timeout(1000).await.ok();
+    Ok(())
+}
+
+/// Sanitiza o código de erro vindo do cabeçalho `x-infinity-erro` (texto hostil: só ASCII
+/// `[a-z0-9-]`, até 40 caracteres).
+pub fn erro_sanitizado(cru: &str) -> String {
+    cru.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(40)
+        .collect()
+}
+
+pub fn registrar_erro(codigo: &str) {
+    let limpo = erro_sanitizado(codigo);
+    if Config::get_option(OPCAO_ERRO) != limpo {
+        Config::set_option(OPCAO_ERRO.to_owned(), limpo);
+    }
+}
+
+pub fn limpar_erro() {
+    if !Config::get_option(OPCAO_ERRO).is_empty() {
+        Config::set_option(OPCAO_ERRO.to_owned(), "".to_owned());
+    }
+}
+
+/// O computador foi removido no Infinity (`heartbeat` devolveu `infinity_desvinculado: true`):
+/// limpa segredo, chave, empresa e consentimento para não voltar sozinho nem ficar preso em
+/// "Ligado a <empresa>", e registra o aviso para quem usa o programa.
+pub fn limpar_vinculo_removido() {
+    for k in [
+        OPCAO_SEGREDO,
+        OPCAO_CHAVE,
+        OPCAO_EMPRESA,
+        OPCAO_SEM_NINGUEM,
+        OPCAO_SEM_NINGUEM_EMPRESA,
+    ] {
+        if !Config::get_option(k).is_empty() {
+            Config::set_option(k.to_owned(), "".to_owned());
+        }
+    }
+    registrar_erro("dispositivo-removido");
 }
 
 /// Caminho elevado (`--infinity-chave`): pede ao serviço, só pela IPC, a troca da chave da
@@ -479,6 +572,7 @@ pub async fn pedir_troca_de_chave(chave: &str) -> ResultType<()> {
 
 pub struct RespostaSysinfo {
     pub texto: String,
+    pub erro: Option<String>,
 }
 
 /// POST /api/sysinfo com o segredo (ou o pedido de um novo). Guarda o segredo que vier no
@@ -487,23 +581,45 @@ pub struct RespostaSysinfo {
 /// `com_convite`: o corpo levou um convite. Aceito, o computador pode ter mudado de empresa:
 /// sem o nome novo no cabeçalho, o nome e o consentimento de antes saem (o "sim" dado a uma
 /// empresa não fica valendo para a do convite).
+/// `com_chave`: o corpo levou uma chave de instalação `irk_` (permite gravar diagnóstico de
+/// falha para a interface sem poluir um computador recém-instalado ainda sem chave).
 pub async fn post_sysinfo(
     url: &str,
     corpo: String,
     com_convite: bool,
+    com_chave: bool,
 ) -> ResultType<RespostaSysinfo> {
     let tinha = segredo();
     let valor = tinha
         .clone()
         .unwrap_or_else(|| PEDIDO_DE_SEGREDO.to_owned());
-    let r = requisicao_estrita(
+    let r = match requisicao_estrita(
         "post",
         url,
         Some(corpo),
         &[(CABECALHO_SEGREDO.to_owned(), valor)],
         TEMPO_LIMITE,
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if (com_chave || com_convite) && tinha.is_none() {
+                registrar_erro("sem-conexao");
+            }
+            return Err(e);
+        }
+    };
+    let texto = r.corpo.trim().to_owned();
+    if r.status >= 500 {
+        if com_chave || com_convite {
+            registrar_erro("erro-servidor");
+        }
+        return Ok(RespostaSysinfo {
+            texto,
+            erro: Some("erro-servidor".to_owned()),
+        });
+    }
     if tinha.is_none() {
         if let Some(s) = r.cabecalho(CABECALHO_SEGREDO) {
             let s = s.trim();
@@ -516,7 +632,6 @@ pub async fn post_sysinfo(
         }
     }
     let nome = r.cabecalho(CABECALHO_EMPRESA).map(nome_de_empresa).unwrap_or_default();
-    let texto = r.corpo.trim().to_owned();
     if !nome.is_empty() {
         if Config::get_option(OPCAO_EMPRESA) != nome {
             Config::set_option(OPCAO_EMPRESA.to_owned(), nome);
@@ -525,7 +640,29 @@ pub async fn post_sysinfo(
         esquecer_empresa();
         log::warn!("Infinity: convite aceito sem o nome da empresa; acesso sem ninguém desligado");
     }
-    Ok(RespostaSysinfo { texto })
+    if texto == "SYSINFO_UPDATED" {
+        limpar_erro();
+        return Ok(RespostaSysinfo { texto, erro: None });
+    }
+    let erro_cabecalho = r
+        .cabecalho(CABECALHO_ERRO)
+        .map(erro_sanitizado)
+        .filter(|s| !s.is_empty());
+    let erro = erro_cabecalho.clone().or_else(|| {
+        if r.status >= 400 {
+            Some("erro-servidor".to_owned())
+        } else if com_chave || com_convite {
+            Some("sem-empresa".to_owned())
+        } else {
+            None
+        }
+    });
+    if com_chave || com_convite || (tinha.is_some() && erro_cabecalho.is_some()) {
+        if let Some(ref cod) = erro {
+            registrar_erro(cod);
+        }
+    }
+    Ok(RespostaSysinfo { texto, erro })
 }
 /// O nome e o consentimento da empresa de antes saem (o consentimento volta a ser perguntado
 /// quando o nome chegar).
@@ -1302,5 +1439,13 @@ mod test {
             vec![("x-infinity-segredo".to_owned(), "ird_x".to_owned())]
         );
         assert!(cabecalho_simples("").is_empty());
+    }
+
+    #[test]
+    fn erro_sanitizado_aceita_so_codigo_limpo() {
+        assert_eq!(erro_sanitizado("  Chave-Invalida\r\n"), "chave-invalida");
+        assert_eq!(erro_sanitizado("dispositivo-ja-cadastrado!@#"), "dispositivo-ja-cadastrado");
+        assert_eq!(erro_sanitizado(&"a".repeat(60)).len(), 40);
+        assert_eq!(erro_sanitizado(""), "");
     }
 }

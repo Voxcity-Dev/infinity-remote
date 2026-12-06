@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 
 const TIME_HEARTBEAT: Duration = Duration::from_secs(15);
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
+/// Backoff progressivo quando há chave pendente de confirmação (5 s → 15 s → 30 s → 120 s).
+const ESPERA_SYSINFO_CHAVE_SEGS: [u64; 4] = [5, 15, 30, 120];
 const TIME_CONN: Duration = Duration::from_secs(3);
 
 #[cfg(not(any(target_os = "ios")))]
@@ -92,10 +94,13 @@ async fn start_hbbs_sync_async() {
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
     // Infinity Remote: a chave da empresa do último sysinfo ACEITO (SYSINFO_UPDATED) e a do
-    // último tentado. Chave nova (colada em Configurações ou por --infinity-chave) reenvia o
-    // sysinfo já, mesmo com ele em dia; recusada ou com falha, reenvia no ritmo normal (120 s).
+    // último tentado. Chave nova (colada em Configurações ou por --infinity-chave) ou pedido
+    // explícito ("Tentar novamente") reenvia o sysinfo na hora; recusada ou com falha, usa
+    // backoff progressivo (5 s, 15 s, 30 s, 120 s).
     let mut chave_enviada: Option<String> = None;
     let mut chave_tentada: Option<String> = None;
+    let mut tentativas_chave: usize = 0;
+    let mut tentar_agora_visto = Config::get_option(crate::infinity::OPCAO_TENTAR_AGORA);
     // Infinity Remote: o convite já tentado neste processo (um convite novo força o reenvio).
     let mut convite_tentado = "".to_owned();
     loop {
@@ -134,14 +139,26 @@ async fn start_hbbs_sync_async() {
                 // Though the username comparison is only necessary on Windows,
                 // we still keep the comparison on other platforms for consistency.
                 let infinity_chave = crate::infinity::chave();
-                let pode_repetir = info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true);
+                let tentar_agora = Config::get_option(crate::infinity::OPCAO_TENTAR_AGORA);
+                let forcar_agora = !tentar_agora.is_empty() && tentar_agora != tentar_agora_visto;
+                if forcar_agora {
+                    tentar_agora_visto = tentar_agora;
+                    tentativas_chave = 0;
+                }
+                let espera_chave = Duration::from_secs(
+                    ESPERA_SYSINFO_CHAVE_SEGS[tentativas_chave.min(ESPERA_SYSINFO_CHAVE_SEGS.len() - 1)],
+                );
+                let pode_repetir_chave = info_uploaded.last_uploaded.map(|x| x.elapsed() >= espera_chave).unwrap_or(true);
                 let chave_nova = infinity_chave.is_some() && infinity_chave != chave_tentada;
-                let chave_pendente = infinity_chave.is_some() && infinity_chave != chave_enviada && pode_repetir;
+                if chave_nova {
+                    tentativas_chave = 0;
+                }
+                let chave_pendente = infinity_chave.is_some() && infinity_chave != chave_enviada && pode_repetir_chave;
                 // Infinity Remote: convite gravado agora (link infinity-remote://convite/...) é
                 // mandado já, mesmo com o sysinfo em dia.
                 let convite = crate::infinity::convite_pendente().unwrap_or_default();
                 let convite_novo = !convite.is_empty() && convite != convite_tentado;
-                let need_upload = chave_nova || chave_pendente || convite_novo || ((!info_uploaded.uploaded || info_uploaded.username.as_ref() != Some(&sys_username)) &&
+                let need_upload = forcar_agora || chave_nova || chave_pendente || convite_novo || ((!info_uploaded.uploaded || info_uploaded.username.as_ref() != Some(&sys_username)) &&
                     info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true));
                 if need_upload {
                     v["version"] = json!(crate::VERSION);
@@ -234,20 +251,27 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                     // Infinity Remote: o sysinfo leva o segredo do computador (ou pede um novo)
-                    // e a resposta traz o segredo no cabeçalho (crate::infinity::post_sysinfo).
-                    match crate::infinity::post_sysinfo(&url.replace("heartbeat", "sysinfo"), v, !convite.is_empty()).await.map(|r| r.texto) {
-                        Ok(x)  => {
+                    // e a resposta traz o segredo, empresa ou erro no cabeçalho (crate::infinity::post_sysinfo).
+                    let tem_chave = infinity_chave.is_some();
+                    match crate::infinity::post_sysinfo(&url.replace("heartbeat", "sysinfo"), v, !convite.is_empty(), tem_chave).await {
+                        Ok(res)  => {
+                            let x = res.texto;
                             if !convite.is_empty() {
                                 // Aceito ou recusado, o convite não volta: o 1º sysinfo o gasta.
                                 crate::infinity::convite_entregue(&convite);
                                 if x == "SYSINFO_UPDATED" {
                                     log::info!("Infinity: convite entregue e aceito");
                                 } else {
-                                    log::warn!("Infinity: convite recusado pelo Infinity ({})", x);
+                                    log::warn!(
+                                        "Infinity: convite recusado pelo Infinity ({}, erro={})",
+                                        x,
+                                        res.erro.as_deref().unwrap_or("desconhecido")
+                                    );
                                 }
                             }
                             if x == "SYSINFO_UPDATED" {
                                 chave_enviada = chave_tentada.clone();
+                                tentativas_chave = 0;
                                 info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
                                 log::info!("sysinfo updated");
                                 if !hash.is_empty() {
@@ -255,14 +279,28 @@ async fn start_hbbs_sync_async() {
                                     config::Status::set("sysinfo_ver", sysinfo_ver.clone());
                                 }
                                 *PRO.lock().unwrap() = true;
-                            } else if x == "ID_NOT_FOUND" || !convite.is_empty() {
-                                // Infinity Remote: convite recusado, tenta já de novo sem ele (chave ou segredo).
+                            } else if x == "ID_NOT_FOUND"
+                                || (!convite.is_empty() && (tem_chave || crate::infinity::segredo().is_some()))
+                            {
+                                // Infinity Remote: convite recusado num PC com chave/segredo tenta de novo sem ele.
                                 info_uploaded.last_uploaded = None; // next heartbeat will upload sysinfo again
                             } else {
+                                if tem_chave {
+                                    tentativas_chave = tentativas_chave.saturating_add(1);
+                                    log::warn!(
+                                        "Infinity: pareamento recusado pelo servidor ({}, erro={})",
+                                        x,
+                                        res.erro.as_deref().unwrap_or("desconhecido")
+                                    );
+                                }
                                 info_uploaded.last_uploaded = Some(Instant::now());
                             }
                         }
-                        _ => {
+                        Err(e) => {
+                            if tem_chave || !convite.is_empty() {
+                                tentativas_chave = tentativas_chave.saturating_add(1);
+                                log::warn!("Infinity: falha ao falar com a API no pareamento: {}", e);
+                            }
                             info_uploaded.last_uploaded = Some(Instant::now());
                         }
                     }
@@ -282,6 +320,19 @@ async fn start_hbbs_sync_async() {
                 v["modified_at"] = json!(modified_at);
                 if let Ok(s) = crate::post_request(url.clone(), v.to_string(), &crate::infinity::cabecalho_segredo()).await {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        if rsp
+                            .remove("infinity_desvinculado")
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            log::info!("Infinity: computador removido no Infinity; limpando vínculo local");
+                            crate::infinity::limpar_vinculo_removido();
+                            info_uploaded.uploaded = false;
+                            info_uploaded.last_uploaded = None;
+                            chave_enviada = None;
+                            chave_tentada = None;
+                            tentativas_chave = 0;
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());

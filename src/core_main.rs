@@ -162,11 +162,17 @@ pub fn core_main() -> Option<Vec<String>> {
 
     // Infinity Remote: instalador baixado pelo convite do ticket (infinity-remote-ric_<token>.exe).
     // Grava a opção infinity-convite; o próximo sysinfo a entrega ao Infinity e a apaga. O
-    // instalador copia esta config para o serviço (--import-config).
+    // instalador copia esta config para o serviço (--import-config), e se o serviço já estiver
+    // rodando neste computador, envia o convite direto pela IPC para parear sem reinstalar.
     #[cfg(windows)]
     if let Some(convite) = crate::platform::windows::get_convite_from_exe_name() {
         if crate::infinity::gravar_convite(&convite) {
             log::info!("Infinity: convite do nome do instalador gravado");
+        }
+        if crate::platform::is_installed() {
+            if let Err(e) = crate::infinity::enviar_convite_ao_servico(&convite) {
+                log::debug!("Infinity: convite não enviado ao serviço pela IPC: {}", e);
+            }
         }
     }
 
