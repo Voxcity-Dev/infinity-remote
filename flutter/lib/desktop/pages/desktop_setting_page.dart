@@ -435,7 +435,7 @@ class _GeneralState extends State<_General> {
   Widget infinityChave() {
     final naEmpresa = infinityComputadorNaEmpresa();
     final temChave = infinityTemChave();
-    final temErro = !naEmpresa && infinityErro().isNotEmpty;
+    final temErro = infinityErro().isNotEmpty;
     return _Card(title: 'infinity-chave-titulo', children: [
       Text(
         infinityEstadoDaChave(),
@@ -444,16 +444,19 @@ class _GeneralState extends State<_General> {
           color: temErro ? Theme.of(context).colorScheme.error : null,
         ),
       ).marginOnly(left: _kContentHMargin),
-      if (naEmpresa)
+      if (naEmpresa) ...[
         Text(
           translate('infinity-chave-trocar-dica'),
           style: TextStyle(fontSize: 12, color: disabledTextColor(context, false)),
-        ).marginOnly(left: _kContentHMargin, top: 4)
-      else ...[
+        ).marginOnly(left: _kContentHMargin, top: 4),
+        if (temErro)
+          _Button('infinity-tentar-novamente',
+              () => infinityTentarNovamente(depois: () => setState(() {}))),
+      ] else ...[
         _Button(
             temChave ? 'infinity-chave-trocar' : 'infinity-chave-colar',
             () => infinityPedirChave(depois: () => setState(() {}))),
-        if (temChave)
+        if (temChave || temErro)
           _Button('infinity-tentar-novamente',
               () => infinityTentarNovamente(depois: () => setState(() {}))),
       ],

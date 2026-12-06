@@ -887,7 +887,7 @@ void TryCreateStartServiceByShell(LPWSTR svcName, LPWSTR svcBinary, LPWSTR szSvc
         }
     }
 
-    hr = StringCchPrintfW(szCmd, cchCmd, L"create %ls binpath= \"%ls\" start= auto DisplayName= \"%ls\"", svcName, szNewBin, szSvcDisplayName);
+    hr = StringCchPrintfW(szCmd, cchCmd, L"create \"%ls\" binpath= \"%ls\" start= auto DisplayName= \"%ls\"", svcName, szNewBin, szSvcDisplayName);
     if (FAILED(hr)) {
         WcaLog(LOGMSG_STANDARD, "Failed to make command: %ls", svcName);
         return;

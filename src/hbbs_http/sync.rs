@@ -16,8 +16,6 @@ use serde_json::{json, Value};
 
 const TIME_HEARTBEAT: Duration = Duration::from_secs(15);
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
-/// Backoff progressivo quando há chave pendente de confirmação (5 s → 15 s → 30 s → 120 s).
-const ESPERA_SYSINFO_CHAVE_SEGS: [u64; 4] = [5, 15, 30, 120];
 const TIME_CONN: Duration = Duration::from_secs(3);
 
 #[cfg(not(any(target_os = "ios")))]
@@ -146,7 +144,7 @@ async fn start_hbbs_sync_async() {
                     tentativas_chave = 0;
                 }
                 let espera_chave = Duration::from_secs(
-                    ESPERA_SYSINFO_CHAVE_SEGS[tentativas_chave.min(ESPERA_SYSINFO_CHAVE_SEGS.len() - 1)],
+                    crate::infinity::espera_sysinfo_chave_segs(tentativas_chave),
                 );
                 let pode_repetir_chave = info_uploaded.last_uploaded.map(|x| x.elapsed() >= espera_chave).unwrap_or(true);
                 let chave_nova = infinity_chave.is_some() && infinity_chave != chave_tentada;

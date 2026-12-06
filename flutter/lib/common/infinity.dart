@@ -434,16 +434,16 @@ Future<void> infinityTentarNovamente({VoidCallback? depois}) async {
 
 /// O texto do estado da chave, para Configurações.
 String infinityEstadoDaChave() {
+  final erro = infinityErro();
+  if (erro.isNotEmpty) {
+    return infinityMensagemDoErro(erro);
+  }
   if (infinityComputadorNaEmpresa()) {
     final empresa = infinityEmpresa();
     if (empresa.isNotEmpty) {
       return translate('infinity-ligado-a').replaceAll('{empresa}', empresa);
     }
     return translate('infinity-chave-estado-ligado');
-  }
-  final erro = infinityErro();
-  if (erro.isNotEmpty) {
-    return infinityMensagemDoErro(erro);
   }
   if (infinityTemChave()) {
     return translate('infinity-chave-estado-aguardando');
@@ -474,9 +474,11 @@ Future<void> infinityPedirChave({bool troca = false, VoidCallback? depois}) asyn
       await bind.mainSetOption(
           key: troca ? kInfinityOpcaoTrocaDeChave : kInfinityOpcaoChave,
           value: chave);
-      await bind.mainSetOption(
-          key: kInfinityOpcaoTentarAgora,
-          value: DateTime.now().millisecondsSinceEpoch.toString());
+      if (!troca) {
+        await bind.mainSetOption(
+            key: kInfinityOpcaoTentarAgora,
+            value: DateTime.now().millisecondsSinceEpoch.toString());
+      }
       await bind.mainSetLocalOption(
           key: kInfinityOpcaoLocalAvisoChave, value: '');
       controller.clear();
@@ -544,14 +546,19 @@ String _erroDispensadoNaSessao = '';
 /// Aviso da janela principal: mostra erro de pareamento, espera pela confirmação ou o
 /// convite para colar a chave da empresa enquanto o computador não está numa.
 Widget infinityAvisoDaChave(BuildContext context, VoidCallback atualizar) {
-  if (bind.isOutgoingOnly() || infinityComputadorNaEmpresa()) {
+  if (bind.isOutgoingOnly()) {
+    return const Offstage();
+  }
+  final naEmpresa = infinityComputadorNaEmpresa();
+  final erro = infinityErro();
+  if (naEmpresa && erro.isEmpty) {
     return const Offstage();
   }
   final cor = Theme.of(context).textTheme.titleLarge?.color;
-  final erro = infinityErro();
   final temChave = infinityTemChave();
 
-  if (erro.isNotEmpty && (temChave || erro != _erroDispensadoNaSessao)) {
+  if (erro.isNotEmpty &&
+      (temChave || naEmpresa || erro != _erroDispensadoNaSessao)) {
     final corErro = Theme.of(context).colorScheme.error;
     return Container(
       margin: const EdgeInsets.fromLTRB(20, 16, 16, 0),
@@ -573,17 +580,21 @@ Widget infinityAvisoDaChave(BuildContext context, VoidCallback atualizar) {
           ]),
           const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 4, children: [
-            if (temChave)
+            if (temChave ||
+                naEmpresa ||
+                erro == 'sem-conexao' ||
+                erro == 'erro-servidor')
               ElevatedButton(
                 onPressed: () => infinityTentarNovamente(depois: atualizar),
                 child: Text(translate('infinity-tentar-novamente')),
               ),
-            ElevatedButton(
-              onPressed: () => infinityPedirChave(depois: atualizar),
-              child: Text(translate(
-                  temChave ? 'infinity-chave-trocar' : 'infinity-chave-colar')),
-            ),
-            if (!temChave)
+            if (!naEmpresa)
+              ElevatedButton(
+                onPressed: () => infinityPedirChave(depois: atualizar),
+                child: Text(translate(
+                    temChave ? 'infinity-chave-trocar' : 'infinity-chave-colar')),
+              ),
+            if (!temChave && !naEmpresa)
               TextButton(
                 onPressed: () {
                   _erroDispensadoNaSessao = erro;

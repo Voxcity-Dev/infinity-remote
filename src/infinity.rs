@@ -507,6 +507,49 @@ pub async fn enviar_convite_ao_servico(convite: &str) -> ResultType<()> {
     Ok(())
 }
 
+/// Backoff progressivo quando há chave pendente de confirmação (5 s → 15 s → 30 s → 120 s).
+pub const ESPERA_SYSINFO_CHAVE_SEGS: [u64; 4] = [5, 15, 30, 120];
+
+/// Espera (em segundos) após `tentativas_falhas` falhas consecutivas de pareamento:
+/// 1 falha → 5 s, 2 → 15 s, 3 → 30 s, 4+ → 120 s.
+pub fn espera_sysinfo_chave_segs(tentativas_falhas: usize) -> u64 {
+    ESPERA_SYSINFO_CHAVE_SEGS[tentativas_falhas
+        .saturating_sub(1)
+        .min(ESPERA_SYSINFO_CHAVE_SEGS.len() - 1)]
+}
+
+/// Classifica o erro retornado pelo `/api/sysinfo` (quando não respondeu `SYSINFO_UPDATED`)
+/// e indica se deve ser gravado em `OPCAO_ERRO` para exibição na interface.
+pub fn classificar_erro_sysinfo(
+    status: u16,
+    erro_cabecalho: Option<&str>,
+    com_chave: bool,
+    com_convite: bool,
+    tinha_segredo: bool,
+) -> (Option<String>, bool) {
+    if status >= 500 {
+        return (
+            Some("erro-servidor".to_owned()),
+            (com_chave || com_convite) && !tinha_segredo,
+        );
+    }
+    let erro_cab = erro_cabecalho
+        .map(erro_sanitizado)
+        .filter(|s| !s.is_empty());
+    let erro = erro_cab.clone().or_else(|| {
+        if status >= 400 {
+            Some("erro-servidor".to_owned())
+        } else if com_chave || com_convite {
+            Some("sem-empresa".to_owned())
+        } else {
+            None
+        }
+    });
+    let deve_registrar = erro.is_some()
+        && (com_chave || com_convite || (tinha_segredo && erro_cab.is_some()));
+    (erro, deve_registrar)
+}
+
 /// Sanitiza o código de erro vindo do cabeçalho `x-infinity-erro` (texto hostil: só ASCII
 /// `[a-z0-9-]`, até 40 caracteres).
 pub fn erro_sanitizado(cru: &str) -> String {
@@ -564,6 +607,11 @@ pub async fn pedir_troca_de_chave(chave: &str) -> ResultType<()> {
         bail!("O serviço não respondeu");
     };
     opcoes.insert(OPCAO_TROCA_DE_CHAVE.to_owned(), chave.to_owned());
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "1".to_owned());
+    opcoes.insert(OPCAO_TENTAR_AGORA.to_owned(), agora);
     let mut c = connect(1000, "").await?;
     c.send(&Data::Options(Some(opcoes))).await?;
     c.next_timeout(1000).await.ok();
@@ -612,13 +660,14 @@ pub async fn post_sysinfo(
     };
     let texto = r.corpo.trim().to_owned();
     if r.status >= 500 {
-        if com_chave || com_convite {
-            registrar_erro("erro-servidor");
+        let (erro, deve_registrar) =
+            classificar_erro_sysinfo(r.status, None, com_chave, com_convite, tinha.is_some());
+        if deve_registrar {
+            if let Some(ref cod) = erro {
+                registrar_erro(cod);
+            }
         }
-        return Ok(RespostaSysinfo {
-            texto,
-            erro: Some("erro-servidor".to_owned()),
-        });
+        return Ok(RespostaSysinfo { texto, erro });
     }
     if tinha.is_none() {
         if let Some(s) = r.cabecalho(CABECALHO_SEGREDO) {
@@ -644,20 +693,14 @@ pub async fn post_sysinfo(
         limpar_erro();
         return Ok(RespostaSysinfo { texto, erro: None });
     }
-    let erro_cabecalho = r
-        .cabecalho(CABECALHO_ERRO)
-        .map(erro_sanitizado)
-        .filter(|s| !s.is_empty());
-    let erro = erro_cabecalho.clone().or_else(|| {
-        if r.status >= 400 {
-            Some("erro-servidor".to_owned())
-        } else if com_chave || com_convite {
-            Some("sem-empresa".to_owned())
-        } else {
-            None
-        }
-    });
-    if com_chave || com_convite || (tinha.is_some() && erro_cabecalho.is_some()) {
+    let (erro, deve_registrar) = classificar_erro_sysinfo(
+        r.status,
+        r.cabecalho(CABECALHO_ERRO),
+        com_chave,
+        com_convite,
+        tinha.is_some(),
+    );
+    if deve_registrar {
         if let Some(ref cod) = erro {
             registrar_erro(cod);
         }
@@ -1447,5 +1490,53 @@ mod test {
         assert_eq!(erro_sanitizado("dispositivo-ja-cadastrado!@#"), "dispositivo-ja-cadastrado");
         assert_eq!(erro_sanitizado(&"a".repeat(60)).len(), 40);
         assert_eq!(erro_sanitizado(""), "");
+    }
+
+    #[test]
+    fn espera_backoff_chave_respeita_degraus() {
+        assert_eq!(espera_sysinfo_chave_segs(0), 5);
+        assert_eq!(espera_sysinfo_chave_segs(1), 5);
+        assert_eq!(espera_sysinfo_chave_segs(2), 15);
+        assert_eq!(espera_sysinfo_chave_segs(3), 30);
+        assert_eq!(espera_sysinfo_chave_segs(4), 120);
+        assert_eq!(espera_sysinfo_chave_segs(99), 120);
+    }
+
+    #[test]
+    fn classificar_erro_sysinfo_cobre_pareado_e_nao_pareado() {
+        // 5xx com chave e sem segredo registra; já pareado não polui UI com falha transitória
+        assert_eq!(
+            classificar_erro_sysinfo(502, None, true, false, false),
+            (Some("erro-servidor".to_owned()), true)
+        );
+        assert_eq!(
+            classificar_erro_sysinfo(502, None, true, false, true),
+            (Some("erro-servidor".to_owned()), false)
+        );
+        // Cabeçalho explícito segredo-invalido em PC já pareado deve ser registrado
+        assert_eq!(
+            classificar_erro_sysinfo(200, Some("segredo-invalido"), false, false, true),
+            (Some("segredo-invalido".to_owned()), true)
+        );
+        // Chave inválida ao parear
+        assert_eq!(
+            classificar_erro_sysinfo(200, Some("chave-invalida"), true, false, false),
+            (Some("chave-invalida".to_owned()), true)
+        );
+        // 200 SEM_EMPRESA sem chave/convite em máquina nova não grava erro
+        assert_eq!(
+            classificar_erro_sysinfo(200, None, false, false, false),
+            (None, false)
+        );
+        // 200 SEM_EMPRESA com chave grava sem-empresa
+        assert_eq!(
+            classificar_erro_sysinfo(200, None, true, false, false),
+            (Some("sem-empresa".to_owned()), true)
+        );
+        // 400 sem cabeçalho com convite grava erro-servidor
+        assert_eq!(
+            classificar_erro_sysinfo(400, None, false, true, false),
+            (Some("erro-servidor".to_owned()), true)
+        );
     }
 }
