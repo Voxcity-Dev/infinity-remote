@@ -2740,7 +2740,8 @@ class _RecordMenu extends StatelessWidget {
   Widget build(BuildContext context) {
     var ffi = Provider.of<FfiModel>(context);
     var recordingModel = Provider.of<RecordingModel>(context);
-    final visible =
+    // Infinity Remote (#51387): o ⏺ só no "O técnico decide" (ou sem Infinity).
+    final visible = recordingModel.botaoPermitido &&
         (recordingModel.start || ffi.permissions['recording'] != false);
     if (!visible) return Offstage();
     return _IconMenuButton(

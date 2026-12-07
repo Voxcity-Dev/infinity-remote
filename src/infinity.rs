@@ -1175,8 +1175,10 @@ pub async fn pedir_prova(rustdesk_id: &str) -> Option<String> {
 
 // ───────────────────── técnico: gravação da sessão (#34141) ─────────────────────
 //
-// Com a empresa gravando (`GET /api/gravacao/config` → `gravar:true`), o programa do técnico
-// grava a sessão inteira numa pasta só dela (`<vídeos>/Infinity/<id>-<início>`), em MP4
+// Com a empresa gravando (`GET /api/gravacao/config` → `modo`), o programa do técnico grava
+// numa pasta só da conexão. `modo` (#51387): `sempre` grava a sessão inteira, sem o ⏺;
+// `tecnico` mostra o ⏺ e o técnico liga e para; `desligado` não grava. Core antigo sem `modo`:
+// vale o `gravar` (true = sempre). A gravação fica em `<vídeos>/Infinity/<id>-<início>`, em MP4
 // (VP9 pelo `scrap::mp4`, H264/H265 pelo ffmpeg). Ao fim da sessão sobe o arquivo em
 // `POST /api/sessoes/:id/gravacao` (multipart, campo `file`) com o token do técnico, pela
 // mesma regra estrita da API (HTTPS, certificado verificado, sem proxy nem rendezvous), e
@@ -1204,10 +1206,47 @@ mod gravacao {
     /// A sessão do core começa antes da 1ª imagem; folga para o relógio dos dois lados.
     const FOLGA_DO_INICIO_SEG: i64 = 120;
 
+    /// Como a empresa grava as sessões (#51387).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ModoDaGravacao {
+        /// Não grava pelo Infinity.
+        Desligado,
+        /// Grava a sessão inteira desde a 1ª imagem; o técnico não vê o ⏺ nem para.
+        Sempre,
+        /// O técnico vê o ⏺ e decide quando gravar e quando parar.
+        Tecnico,
+    }
+
+    impl ModoDaGravacao {
+        pub fn de_texto(t: &str) -> Option<Self> {
+            match t {
+                "desligado" => Some(Self::Desligado),
+                "sempre" => Some(Self::Sempre),
+                "tecnico" => Some(Self::Tecnico),
+                _ => None,
+            }
+        }
+
+        pub fn texto(self) -> &'static str {
+            match self {
+                Self::Desligado => "desligado",
+                Self::Sempre => "sempre",
+                Self::Tecnico => "tecnico",
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     pub struct ConfigDaGravacao {
-        pub gravar: bool,
+        pub modo: ModoDaGravacao,
         pub max_bytes: u64,
+    }
+
+    impl ConfigDaGravacao {
+        /// A empresa aceita gravação (sempre ou pelo técnico).
+        pub fn grava(&self) -> bool {
+            self.modo != ModoDaGravacao::Desligado
+        }
     }
 
     pub(super) fn token_do_tecnico() -> Option<String> {
@@ -1221,8 +1260,15 @@ mod gravacao {
 
     pub fn ler_config_da_gravacao(corpo: &str) -> Option<ConfigDaGravacao> {
         let v: Value = serde_json::from_str(corpo).ok()?;
+        // Core antigo não manda `modo` (ou manda um que este programa não conhece): vale o
+        // `gravar`, que o core mantém = (modo sempre).
+        let modo = match v["modo"].as_str().and_then(ModoDaGravacao::de_texto) {
+            Some(m) => m,
+            None if v["gravar"].as_bool()? => ModoDaGravacao::Sempre,
+            None => ModoDaGravacao::Desligado,
+        };
         Some(ConfigDaGravacao {
-            gravar: v["gravar"].as_bool()?,
+            modo,
             max_bytes: v["max_bytes"].as_u64().unwrap_or(0),
         })
     }
@@ -1799,8 +1845,40 @@ mod test {
     fn gravacao_config_sessao_e_multipart() {
         assert_eq!(
             ler_config_da_gravacao(r#"{"gravar":true,"max_bytes":2147483648}"#),
-            Some(ConfigDaGravacao { gravar: true, max_bytes: 2147483648 })
+            Some(ConfigDaGravacao {
+                modo: ModoDaGravacao::Sempre,
+                max_bytes: 2147483648
+            })
         );
+        // #51387: `modo` vence `gravar`; sem `modo` (core antigo) vale o `gravar`.
+        assert_eq!(
+            ler_config_da_gravacao(r#"{"modo":"tecnico","gravar":false,"max_bytes":5}"#),
+            Some(ConfigDaGravacao {
+                modo: ModoDaGravacao::Tecnico,
+                max_bytes: 5
+            })
+        );
+        assert_eq!(
+            ler_config_da_gravacao(r#"{"modo":"desligado","gravar":false,"max_bytes":5}"#)
+                .map(|c| c.grava()),
+            Some(false)
+        );
+        assert_eq!(
+            ler_config_da_gravacao(r#"{"modo":"sempre","gravar":true,"max_bytes":5}"#)
+                .map(|c| c.modo),
+            Some(ModoDaGravacao::Sempre)
+        );
+        assert_eq!(
+            ler_config_da_gravacao(r#"{"gravar":false,"max_bytes":5}"#).map(|c| c.modo),
+            Some(ModoDaGravacao::Desligado)
+        );
+        assert_eq!(
+            ler_config_da_gravacao(r#"{"modo":"futuro","gravar":true}"#).map(|c| c.modo),
+            Some(ModoDaGravacao::Sempre)
+        );
+        assert!(ler_config_da_gravacao(r#"{"modo":"tecnico"}"#)
+            .unwrap()
+            .grava());
         assert_eq!(ler_config_da_gravacao(r#"{"max_bytes":1}"#), None);
         assert_eq!(ler_config_da_gravacao("<html>"), None);
 

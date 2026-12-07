@@ -967,8 +967,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::RecordScreen(start) => {
-                // Infinity Remote (#34141): com a empresa gravando, o técnico não para a gravação.
-                let pela_empresa = self.handler.lc.read().unwrap().infinity_gravacao.is_some();
+                // Infinity Remote (#34141): com a empresa gravando sempre, o técnico não para a
+                // gravação. No modo "O técnico decide" (#51387) ele liga e para no ⏺.
+                let pela_empresa = self.handler.lc.read().unwrap().infinity_grava_sozinho();
                 if !start && pela_empresa {
                     log::info!("Infinity: a empresa grava as sessões; a gravação continua");
                     self.handler.update_record_status(self.last_record_state);
@@ -2483,10 +2484,11 @@ impl<T: InvokeUiSession> Remote<T> {
         );
         self.video_threads.insert(display, video_thread);
         if self.video_threads.len() == 1 {
-            // Infinity Remote (#34141): a empresa grava as sessões = grava desde a 1ª imagem.
+            // Infinity Remote (#34141): a empresa grava sempre = grava desde a 1ª imagem. No
+            // modo "O técnico decide" (#51387) não começa sozinha: é o ⏺ do técnico.
             let auto_record =
                 LocalConfig::get_bool_option(config::keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING)
-                    || self.handler.lc.read().unwrap().infinity_gravacao.is_some();
+                    || self.handler.lc.read().unwrap().infinity_grava_sozinho();
             self.handler.lc.write().unwrap().record_state = auto_record;
             self.update_record_state();
         }
@@ -2497,7 +2499,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let permission = self.handler.lc.read().unwrap().record_permission;
         if !permission {
             self.handler.lc.write().unwrap().record_state = false;
-        } else if self.handler.lc.read().unwrap().infinity_gravacao.is_some()
+        } else if self.handler.lc.read().unwrap().infinity_grava_sozinho()
             && !self.video_threads.is_empty()
         {
             // Infinity Remote: o computador voltou a permitir a gravação: a da empresa volta.

@@ -640,6 +640,11 @@ impl<T: InvokeUiSession> Session<T> {
         if k.eq("remote_dir") {
             return self.lc.read().unwrap().get_remote_dir();
         }
+        // Infinity Remote (#51387): o modo de gravação da empresa para a barra decidir o ⏺
+        // ("desligado", "sempre", "tecnico"; vazio = sem Infinity, vale o ⏺ do RustDesk).
+        if k.eq("infinity-modo-gravacao") {
+            return self.lc.read().unwrap().infinity_modo_gravacao.clone();
+        }
         self.lc.read().unwrap().get_option(&k)
     }
 
