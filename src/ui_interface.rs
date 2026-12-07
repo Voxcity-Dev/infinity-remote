@@ -245,6 +245,11 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    // Infinity Remote (#51392): o token do técnico vai para o cofre do sistema.
+    if crate::infinity::eh_a_chave_do_token(&key) {
+        crate::infinity::guardar_token(&value);
+        return;
+    }
     LocalConfig::set_option(key.clone(), value);
 }
 

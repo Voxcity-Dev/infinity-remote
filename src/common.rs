@@ -1138,6 +1138,10 @@ pub fn get_ipv6_punch_enabled() -> bool {
 }
 
 pub fn get_local_option(key: &str) -> String {
+    // Infinity Remote (#51392): o token do técnico mora no cofre do sistema.
+    if crate::infinity::eh_a_chave_do_token(key) {
+        return crate::infinity::token_guardado();
+    }
     let v = LocalConfig::get_option(key);
     if key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_IPV6_PUNCH {
         if v.is_empty() {

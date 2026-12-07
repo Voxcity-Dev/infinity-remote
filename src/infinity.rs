@@ -11,7 +11,11 @@
 //!   a primeira com `allow-insecure-tls-fallback`, a segunda por padrão).
 //! - Convite (`ric_`): do nome do instalador (Windows) ou do link `infinity-remote://convite/<token>`.
 //! - Acesso sem ninguém: o técnico leva a prova (`irp_`) no LoginRequest; o computador com o
-//!   consentimento a confere em `/api/autorizar-acesso` (com o segredo).
+//!   consentimento a confere em `/api/autorizar-acesso` (com o segredo). O consentimento é do
+//!   id da empresa (`x-infinity-empresa-id`), nunca do nome (#51392).
+//! - Com ou sem alguém na frente, o computador repassa a prova na auditoria "autorizada": é
+//!   ela que diz ao Infinity quem é o técnico (#51392).
+//! - O token `irm_` do técnico fica no cofre do sistema, não em texto na config (#51392).
 //!
 //! Nenhum valor de chave, segredo, convite, prova ou token vai para log.
 
@@ -41,8 +45,11 @@ pub const OPCAO_SEGREDO: &str = "infinity-segredo";
 pub const OPCAO_CONVITE: &str = "infinity-convite";
 /// sha256 (hex) do último convite já entregue: o mesmo instalador aberto de novo não o repete.
 pub const OPCAO_CONVITE_GASTO: &str = "infinity-convite-gasto";
-/// Nome da empresa, quando o Infinity o manda (cabeçalho `x-infinity-empresa`).
+/// Nome da empresa, quando o Infinity o manda (cabeçalho `x-infinity-empresa`). Só para mostrar.
 pub const OPCAO_EMPRESA: &str = "infinity-empresa";
+/// O id da empresa (tenant_id, cabeçalho `x-infinity-empresa-id`). Só o serviço grava. É a ele
+/// que o "sim" do acesso sem ninguém se amarra: o nome muda e se repete, o id não (#51392).
+pub const OPCAO_EMPRESA_ID: &str = "infinity-empresa-id";
 /// Último código de erro de pareamento devolvido pelo Infinity (cabeçalho `x-infinity-erro`)
 /// ou pelo cliente (`sem-conexao`, `erro-servidor`, `dispositivo-removido`). Só o serviço grava.
 pub const OPCAO_ERRO: &str = "infinity-erro";
@@ -51,15 +58,17 @@ pub const OPCAO_ERRO: &str = "infinity-erro";
 pub const OPCAO_TENTAR_AGORA: &str = "infinity-tentar-agora";
 /// Consentimento "técnicos da empresa acessam sem alguém aqui": "Y", "N" ou vazio (não perguntado).
 pub const OPCAO_SEM_NINGUEM: &str = "infinity-acesso-sem-ninguem";
-/// O nome da empresa que a pessoa viu ao responder o consentimento. Só vale enquanto for o
-/// nome que o Infinity manda hoje: sem nome, ou com outro nome, a resposta não vale e a
-/// pergunta volta (um convite repassado por outra empresa não leva o "sim" junto).
+/// O nome da empresa que a pessoa viu ao responder o consentimento (só registro; não decide).
 pub const OPCAO_SEM_NINGUEM_EMPRESA: &str = "infinity-acesso-sem-ninguem-empresa";
+/// O id da empresa da pergunta respondida. A resposta só vale enquanto for o id que o
+/// Infinity manda hoje (#51392); o core confere o mesmo id no autorizar-acesso.
+pub const OPCAO_SEM_NINGUEM_EMPRESA_ID: &str = "infinity-acesso-sem-ninguem-empresa-id";
 /// Lado do técnico: pedido do ticket (`<rustdesk_id>:<pedido_uuid>`) vindo do link de conexão.
 pub const OPCAO_LOCAL_PEDIDO: &str = "infinity-pedido";
 
 pub const CABECALHO_SEGREDO: &str = "x-infinity-segredo";
 pub const CABECALHO_EMPRESA: &str = "x-infinity-empresa";
+pub const CABECALHO_EMPRESA_ID: &str = "x-infinity-empresa-id";
 pub const CABECALHO_ERRO: &str = "x-infinity-erro";
 const PEDIDO_DE_SEGREDO: &str = "novo";
 
@@ -435,6 +444,7 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
     manter(novas, OPCAO_SEGREDO);
     manter(novas, OPCAO_CONVITE_GASTO);
     manter(novas, OPCAO_EMPRESA);
+    manter(novas, OPCAO_EMPRESA_ID);
     manter(novas, OPCAO_ERRO);
     let gasto = Config::get_option(OPCAO_CONVITE_GASTO);
     let mut convite_novo = false;
@@ -463,8 +473,10 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
             novas.remove(OPCAO_SEGREDO);
             // O nome e o consentimento eram da empresa antiga: na nova, pergunta de novo.
             novas.remove(OPCAO_EMPRESA);
+            novas.remove(OPCAO_EMPRESA_ID);
             novas.remove(OPCAO_SEM_NINGUEM);
             novas.remove(OPCAO_SEM_NINGUEM_EMPRESA);
+            novas.remove(OPCAO_SEM_NINGUEM_EMPRESA_ID);
             limpar_erro_agora = true;
             log::info!("Infinity: chave da empresa trocada; o segredo será pedido de novo");
         }
@@ -582,8 +594,10 @@ pub fn limpar_vinculo_removido() {
         OPCAO_SEGREDO,
         OPCAO_CHAVE,
         OPCAO_EMPRESA,
+        OPCAO_EMPRESA_ID,
         OPCAO_SEM_NINGUEM,
         OPCAO_SEM_NINGUEM_EMPRESA,
+        OPCAO_SEM_NINGUEM_EMPRESA_ID,
     ] {
         if !Config::get_option(k).is_empty() {
             Config::set_option(k.to_owned(), "".to_owned());
@@ -680,12 +694,35 @@ pub async fn post_sysinfo(
             }
         }
     }
-    let nome = r.cabecalho(CABECALHO_EMPRESA).map(nome_de_empresa).unwrap_or_default();
+    let aceito = texto == "SYSINFO_UPDATED";
+    let id = r.cabecalho(CABECALHO_EMPRESA_ID).and_then(id_de_empresa);
+    match id {
+        Some(id) => {
+            if Config::get_option(OPCAO_EMPRESA_ID) != id {
+                // Outra empresa: o id novo entra antes de tudo. O "sim" guardado é de outro
+                // id e deixa de valer nesta mesma gravação (sem janela); depois sai.
+                Config::set_option(OPCAO_EMPRESA_ID.to_owned(), id);
+                esquecer_consentimento();
+            }
+        }
+        None if aceito && (com_convite || !Config::get_option(OPCAO_EMPRESA_ID).is_empty()) => {
+            // Aceito sem o id (convite, ou core de antes do #51392): não se sabe a empresa.
+            esquecer_empresa();
+            log::warn!(
+                "Infinity: sysinfo aceito sem o id da empresa; acesso sem ninguém desligado"
+            );
+        }
+        None => {}
+    }
+    let nome = r
+        .cabecalho(CABECALHO_EMPRESA)
+        .map(nome_de_empresa)
+        .unwrap_or_default();
     if !nome.is_empty() {
         if Config::get_option(OPCAO_EMPRESA) != nome {
             Config::set_option(OPCAO_EMPRESA.to_owned(), nome);
         }
-    } else if com_convite && texto == "SYSINFO_UPDATED" {
+    } else if com_convite && aceito {
         esquecer_empresa();
         log::warn!("Infinity: convite aceito sem o nome da empresa; acesso sem ninguém desligado");
     }
@@ -707,13 +744,36 @@ pub async fn post_sysinfo(
     }
     Ok(RespostaSysinfo { texto, erro })
 }
-/// O nome e o consentimento da empresa de antes saem (o consentimento volta a ser perguntado
-/// quando o nome chegar).
+/// O nome, o id e o consentimento da empresa de antes saem (o consentimento volta a ser
+/// perguntado quando o nome e o id chegarem). O id sai primeiro: sem id, nada vale.
 fn esquecer_empresa() {
-    for k in [OPCAO_EMPRESA, OPCAO_SEM_NINGUEM, OPCAO_SEM_NINGUEM_EMPRESA] {
+    for k in [OPCAO_EMPRESA_ID, OPCAO_EMPRESA] {
         if !Config::get_option(k).is_empty() {
             Config::set_option(k.to_owned(), "".to_owned());
         }
+    }
+    esquecer_consentimento();
+}
+
+fn esquecer_consentimento() {
+    for k in [
+        OPCAO_SEM_NINGUEM,
+        OPCAO_SEM_NINGUEM_EMPRESA_ID,
+        OPCAO_SEM_NINGUEM_EMPRESA,
+    ] {
+        if !Config::get_option(k).is_empty() {
+            Config::set_option(k.to_owned(), "".to_owned());
+        }
+    }
+}
+
+/// O id da empresa no cabeçalho: só um uuid, em minúsculas.
+fn id_de_empresa(cru: &str) -> Option<String> {
+    let id = cru.trim().to_ascii_lowercase();
+    if uuid_valido(&id) && id.matches('-').count() == 4 {
+        Some(id)
+    } else {
+        None
     }
 }
 
@@ -763,18 +823,23 @@ pub fn empresa() -> String {
     Config::get_option(OPCAO_EMPRESA).trim().to_owned()
 }
 
-/// O consentimento "técnicos da empresa acessam sem alguém aqui" foi dado, com o nome da
-/// empresa na tela, e para a empresa a que o computador está ligado hoje.
+/// O id da empresa que o Infinity mandou (validado no core), ou vazio.
+pub fn empresa_id() -> String {
+    Config::get_option(OPCAO_EMPRESA_ID).trim().to_owned()
+}
+
+/// O consentimento "técnicos da empresa acessam sem alguém aqui" foi dado para a empresa (pelo
+/// id) a que o computador está ligado hoje.
 pub fn consentimento_dado() -> bool {
     consentimento_vale(
         &Config::get_option(OPCAO_SEM_NINGUEM),
-        &Config::get_option(OPCAO_SEM_NINGUEM_EMPRESA),
-        &empresa(),
+        &Config::get_option(OPCAO_SEM_NINGUEM_EMPRESA_ID),
+        &empresa_id(),
     )
 }
 
-fn consentimento_vale(resposta: &str, empresa_da_resposta: &str, empresa_hoje: &str) -> bool {
-    resposta == "Y" && !empresa_hoje.is_empty() && empresa_da_resposta.trim() == empresa_hoje
+fn consentimento_vale(resposta: &str, id_da_resposta: &str, id_hoje: &str) -> bool {
+    resposta == "Y" && !id_hoje.is_empty() && id_da_resposta.trim() == id_hoje
 }
 
 /// Por que o acesso sem ninguém não abriu. `pelo_infinity`: o Infinity respondeu e recusou
@@ -800,11 +865,13 @@ pub async fn autorizar_acesso(peer_id: &str, prova: &str) -> Result<String, Recu
             pelo_infinity: false,
         });
     }
+    // O id da empresa a que a pessoa deu o "sim": o core recusa se não for a deste computador.
     let corpo = json!({
         "id": Config::get_id(),
         "uuid": crate::encode64(hbb_common::get_uuid()),
         "prova": prova,
         "peer_id": peer_id,
+        "consentimento": Config::get_option(OPCAO_SEM_NINGUEM_EMPRESA_ID).trim(),
     })
     .to_string();
     let mut cabecalhos = Vec::new();
@@ -858,6 +925,185 @@ pub async fn autorizar_acesso(peer_id: &str, prova: &str) -> Result<String, Recu
     })
 }
 
+// ───────────────────────── técnico: o token no cofre (#51392) ─────────────────────────
+//
+// O token irm_ do técnico abre todos os computadores da empresa que consentiram. Em vez de
+// texto puro na config local (`access_token`), ele vai para o cofre do sistema (Credential
+// Manager, Keychain, Secret Service) e a config guarda só a marca `MARCA_DO_COFRE`. Sem cofre
+// (Linux sem Secret Service, celular), fica na config como antes, com aviso no log. O token
+// que um programa anterior deixou em texto vai para o cofre na 1ª leitura.
+
+/// O que fica no lugar do token na config local quando ele está no cofre.
+pub const MARCA_DO_COFRE: &str = "infinity-cofre";
+const CHAVE_DO_TOKEN: &str = "access_token";
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const SERVICO_NO_COFRE: &str = "Infinity Remote";
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod cofre {
+    use super::*;
+
+    fn entrada() -> Option<keyring::Entry> {
+        keyring::Entry::new(SERVICO_NO_COFRE, CHAVE_DO_TOKEN)
+            .map_err(|e| log::warn!("Infinity: cofre do sistema indisponível: {}", e))
+            .ok()
+    }
+
+    pub fn guardar(token: &str) -> bool {
+        match entrada().map(|e| e.set_password(token)) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                log::warn!("Infinity: o token não coube no cofre do sistema: {}", e);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn ler() -> Option<String> {
+        match entrada()?.get_password() {
+            Ok(t) => Some(t),
+            Err(keyring::Error::NoEntry) => None,
+            Err(e) => {
+                log::warn!("Infinity: token não lido do cofre do sistema: {}", e);
+                None
+            }
+        }
+    }
+
+    pub fn apagar() {
+        if let Some(e) = entrada() {
+            match e.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => log::warn!("Infinity: token não apagado do cofre do sistema: {}", e),
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+mod cofre {
+    pub fn guardar(_token: &str) -> bool {
+        false
+    }
+    pub fn ler() -> Option<String> {
+        None
+    }
+    pub fn apagar() {}
+}
+
+/// `access_token` na config local é a chave que o upstream lê e grava (Flutter, Sciter,
+/// Rust): toda leitura e gravação dela passa por aqui.
+pub fn eh_a_chave_do_token(chave: &str) -> bool {
+    chave == CHAVE_DO_TOKEN
+}
+
+lazy_static::lazy_static! {
+    /// O token lido do cofre, nesta execução: a interface o pede a cada chamada da API e o
+    /// cofre (D-Bus, Keychain) não precisa ser consultado toda vez.
+    static ref TOKEN_DO_COFRE: std::sync::Mutex<Option<String>> = Default::default();
+}
+
+fn lembrar_do_cofre(token: Option<String>) {
+    if let Ok(mut t) = TOKEN_DO_COFRE.lock() {
+        *t = token;
+    }
+}
+
+/// Grava o token do técnico: o irm_ no cofre (a config fica com a marca); vazio apaga dos
+/// dois; outro valor (que não é do Infinity) fica na config como no upstream.
+pub fn guardar_token(token: &str) {
+    if token.is_empty() || !token.starts_with(PREFIXO_TOKEN_TECNICO) {
+        lembrar_do_cofre(None);
+        cofre::apagar();
+        LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), token.to_owned());
+        return;
+    }
+    let na_config = if cofre::guardar(token) {
+        lembrar_do_cofre(Some(token.to_owned()));
+        MARCA_DO_COFRE.to_owned()
+    } else {
+        log::warn!("Infinity: sem cofre do sistema; o token fica na config local");
+        token.to_owned()
+    };
+    LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), na_config);
+}
+
+/// O token do técnico, do cofre ou da config (vazio se não há).
+pub fn token_guardado() -> String {
+    let na_config = LocalConfig::get_option(CHAVE_DO_TOKEN);
+    match token_na_config(&na_config) {
+        OndeEsta::NoCofre => {
+            if let Some(t) = TOKEN_DO_COFRE.lock().ok().and_then(|t| t.clone()) {
+                return t;
+            }
+            let lido = cofre::ler();
+            lembrar_do_cofre(lido.clone());
+            lido.unwrap_or_default()
+        }
+        OndeEsta::EmTexto => {
+            // Deixado em texto por um programa anterior (ou sem cofre): tenta levar ao cofre.
+            if cofre::guardar(&na_config) {
+                lembrar_do_cofre(Some(na_config.clone()));
+                LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), MARCA_DO_COFRE.to_owned());
+            }
+            na_config
+        }
+        OndeEsta::Outro => na_config,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum OndeEsta {
+    NoCofre,
+    EmTexto,
+    Outro,
+}
+
+fn token_na_config(valor: &str) -> OndeEsta {
+    if valor == MARCA_DO_COFRE {
+        OndeEsta::NoCofre
+    } else if valor.starts_with(PREFIXO_TOKEN_TECNICO) {
+        OndeEsta::EmTexto
+    } else {
+        OndeEsta::Outro
+    }
+}
+
+/// O cache da agenda e dos grupos (`*_ab`, `*_group`) guardava o token para conferir se o
+/// cache é do login de hoje: guarda agora só a impressão dele (sha256).
+pub fn token_para_o_cache(token: &str) -> String {
+    if token.starts_with(PREFIXO_TOKEN_TECNICO) {
+        format!("sha256:{}", sha256_hex(token))
+    } else {
+        token.to_owned()
+    }
+}
+
+/// O JSON do cache que a interface manda gravar, com o token trocado pela impressão.
+pub fn cache_sem_token(json: String) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(&json) else {
+        return json;
+    };
+    let Some(t) = v
+        .get("access_token")
+        .and_then(|t| t.as_str())
+        .map(str::to_owned)
+    else {
+        return json;
+    };
+    if !t.starts_with(PREFIXO_TOKEN_TECNICO) {
+        return json;
+    }
+    v["access_token"] = json!(token_para_o_cache(&t));
+    v.to_string()
+}
+
+/// O cache é do token de hoje? Aceita a impressão (programa novo) e o token cru (cache antigo).
+pub fn cache_do_token(no_cache: &str, token: &str) -> bool {
+    !token.is_empty() && (no_cache == token || no_cache == token_para_o_cache(token))
+}
+
 // ───────────────────────────── lado do técnico ─────────────────────────────
 
 pub fn id_do_computador_valido(id: &str) -> bool {
@@ -889,7 +1135,7 @@ pub async fn pedir_prova(rustdesk_id: &str) -> Option<String> {
     if !id_do_computador_valido(rustdesk_id) {
         return None;
     }
-    let token = LocalConfig::get_option("access_token");
+    let token = token_guardado();
     if !token.starts_with(PREFIXO_TOKEN_TECNICO) {
         return None;
     }
@@ -959,7 +1205,7 @@ mod gravacao {
     }
 
     pub(super) fn token_do_tecnico() -> Option<String> {
-        let t = LocalConfig::get_option("access_token");
+        let t = token_guardado();
         if t.starts_with(PREFIXO_TOKEN_TECNICO) {
             Some(t)
         } else {
@@ -1433,15 +1679,50 @@ mod test {
     }
 
     #[test]
-    fn consentimento_so_com_o_nome_da_empresa() {
-        assert!(consentimento_vale("Y", "Acme Ltda", "Acme Ltda"));
-        // Sem nome: o "sim" dado ao texto genérico não abre a porta.
+    fn consentimento_so_com_o_id_da_empresa() {
+        let a = "11111111-aaaa-4111-8111-111111111111";
+        let b = "22222222-bbbb-4222-8222-222222222222";
+        assert!(consentimento_vale("Y", a, a));
+        // Sem id: o "sim" não abre a porta.
         assert!(!consentimento_vale("Y", "", ""));
-        assert!(!consentimento_vale("Y", "", "Acme Ltda"));
-        // Outra empresa: o "sim" era para a de antes.
-        assert!(!consentimento_vale("Y", "Acme Ltda", "Outra SA"));
-        assert!(!consentimento_vale("N", "Acme Ltda", "Acme Ltda"));
-        assert!(!consentimento_vale("", "Acme Ltda", "Acme Ltda"));
+        assert!(!consentimento_vale("Y", "", a));
+        // Outra empresa, mesmo com o mesmo nome: o "sim" era do id de antes.
+        assert!(!consentimento_vale("Y", a, b));
+        // O nome no lugar do id não vale.
+        assert!(!consentimento_vale("Y", "Acme Ltda", a));
+        assert!(!consentimento_vale("N", a, a));
+        assert!(!consentimento_vale("", a, a));
+    }
+
+    #[test]
+    fn token_no_cofre_e_impressao_no_cache() {
+        let t = format!("irm_{}", "A".repeat(43));
+        assert_eq!(token_na_config(MARCA_DO_COFRE), OndeEsta::NoCofre);
+        assert_eq!(token_na_config(&t), OndeEsta::EmTexto);
+        assert_eq!(token_na_config(""), OndeEsta::Outro);
+        assert_eq!(token_na_config("eyJ.outro"), OndeEsta::Outro);
+        let impressao = token_para_o_cache(&t);
+        assert!(impressao.starts_with("sha256:") && !impressao.contains(&t));
+        assert!(cache_do_token(&impressao, &t));
+        assert!(cache_do_token(&t, &t));
+        assert!(!cache_do_token(&impressao, &format!("irm_{}", "B".repeat(43))));
+        assert!(!cache_do_token("", ""));
+        assert!(eh_a_chave_do_token("access_token"));
+        let cache = cache_sem_token(json!({"access_token": t, "ab_entries": []}).to_string());
+        assert!(!cache.contains(&t) && cache.contains("sha256:"));
+        assert_eq!(cache_sem_token("nao json".to_owned()), "nao json");
+        assert!(!eh_a_chave_do_token("user_info"));
+    }
+
+    #[test]
+    fn id_da_empresa_so_uuid() {
+        assert_eq!(
+            id_de_empresa(" 11111111-AAAA-4111-8111-111111111111 ").as_deref(),
+            Some("11111111-aaaa-4111-8111-111111111111")
+        );
+        assert_eq!(id_de_empresa("Acme Ltda"), None);
+        assert_eq!(id_de_empresa(""), None);
+        assert_eq!(id_de_empresa("------------------------------------"), None);
     }
 
     #[test]

@@ -1691,6 +1691,14 @@ impl Connection {
         if self.conn_audit_two_factor != ConnAuditTwoFactor::None {
             audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
         }
+        // Infinity Remote (#51392): a prova irp_ que o técnico trouxe no login vai junto, com
+        // ou sem alguém na frente. É ela que diz ao Infinity quem é o técnico (o `peer` é só
+        // declarado pelo programa dele). Só para a API do Infinity, e nunca em log.
+        if crate::infinity::token_valido(&self.lr.infinity_prova, crate::infinity::PREFIXO_PROVA)
+            && crate::infinity::eh_api_do_infinity(&self.server_audit_conn)
+        {
+            audit["infinity_prova"] = json!(self.lr.infinity_prova);
+        }
         self.post_conn_audit(audit);
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
