@@ -1796,6 +1796,10 @@ pub struct LoginConfigHandler {
     // Infinity Remote (#34141): a empresa do técnico grava as sessões; a pasta desta
     // conexão (a gravação sobe ao Infinity no fim). None = não grava pelo Infinity.
     pub infinity_gravacao: Option<String>,
+    // Infinity Remote (#51387): o modo da empresa ("desligado", "sempre" ou "tecnico"); vazio
+    // = sem Infinity (sem login ou API fora do ar). Em "tecnico" a pasta existe, mas quem liga
+    // e para a gravação é o técnico, no ⏺.
+    pub infinity_modo_gravacao: String,
 }
 
 impl Deref for LoginConfigHandler {
@@ -2519,6 +2523,13 @@ impl LoginConfigHandler {
         }
         *self.custom_fps.lock().unwrap() = Some(fps as _);
         msg_out
+    }
+
+    /// Infinity Remote: a empresa grava esta conexão inteira sozinha (modo "sempre", ou core
+    /// antigo com `gravar`): grava desde a 1ª imagem e o técnico não para. Em "tecnico" a pasta
+    /// existe, mas o ⏺ é do técnico (#51387).
+    pub fn infinity_grava_sozinho(&self) -> bool {
+        self.infinity_gravacao.is_some() && self.infinity_modo_gravacao != "tecnico"
     }
 
     pub fn get_option(&self, k: &str) -> String {
@@ -3652,14 +3663,20 @@ pub async fn handle_hash(
         lc.write().unwrap().infinity_prova = prova.unwrap_or_default();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            let pasta = match gravacao {
-                Some(c) if c.gravar => Some(crate::infinity::pasta_da_gravacao(&peer_id)),
+            let pasta = match &gravacao {
+                Some(c) if c.grava() => Some(crate::infinity::pasta_da_gravacao(&peer_id)),
                 _ => None,
             };
+            let modo = gravacao.as_ref().map(|c| c.modo.texto()).unwrap_or_default();
             if pasta.is_some() {
-                log::info!("Infinity: a empresa grava as sessões; esta conexão será gravada");
+                log::info!(
+                    "Infinity: a empresa grava as sessões (modo {}); a gravação vai ao Infinity",
+                    modo
+                );
             }
-            lc.write().unwrap().infinity_gravacao = pasta;
+            let mut lc = lc.write().unwrap();
+            lc.infinity_gravacao = pasta;
+            lc.infinity_modo_gravacao = modo.to_owned();
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let _ = (gravacao, com_video);

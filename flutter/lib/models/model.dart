@@ -1451,6 +1451,7 @@ class FfiModel with ChangeNotifier {
         handleResolutions(peerId, evt["resolutions"]);
       }
       parent.target?.elevationModel.onPeerInfo(_pi);
+      parent.target?.recordingModel.onPeerInfo();
     }
     if (connType == ConnType.defaultConn) {
       setViewOnly(
@@ -3619,6 +3620,27 @@ class RecordingModel with ChangeNotifier {
   RecordingModel(this.parent);
   bool _start = false;
   bool get start => _start;
+
+  /// Infinity Remote (#51387): o modo de gravação da empresa ("desligado", "sempre",
+  /// "tecnico"); vazio = sem Infinity (vale o botão do RustDesk).
+  String _modoInfinity = '';
+
+  /// O ⏺ aparece só no "O técnico decide" (ou sem Infinity): em "Gravar sempre" a
+  /// empresa grava sozinha e o técnico não para; em "Não gravar" nada grava.
+  bool get botaoPermitido => _modoInfinity == '' || _modoInfinity == 'tecnico';
+
+  /// O modo é lido antes do login (ao conectar); a informação do computador chega depois.
+  onPeerInfo() async {
+    final sessionId = parent.target?.sessionId;
+    if (sessionId == null) return;
+    final modo = await bind.sessionGetOption(
+            sessionId: sessionId, arg: 'infinity-modo-gravacao') ??
+        '';
+    if (modo != _modoInfinity) {
+      _modoInfinity = modo;
+      notifyListeners();
+    }
+  }
 
   toggle() async {
     if (isIOS) return;
