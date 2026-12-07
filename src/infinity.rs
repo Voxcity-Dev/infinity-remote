@@ -1181,12 +1181,18 @@ pub async fn pedir_prova(rustdesk_id: &str) -> Option<String> {
 // `POST /api/sessoes/:id/gravacao` (multipart, campo `file`) com o token do técnico, pela
 // mesma regra estrita da API (HTTPS, certificado verificado, sem proxy nem rendezvous), e
 // apaga o arquivo local só depois do 2xx. Recusa (4xx) ou falha: o arquivo fica na pasta.
+// Desde o #51388 o envio passa por uma fila local persistente (`fila_gravacao`): o que não
+// subiu ao fim (programa fechado, PC desligado, rede fora) sobe ao abrir o programa de novo.
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use gravacao::*;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod fila_gravacao;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod gravacao {
+    use super::fila_gravacao as fila;
     use super::*;
     use std::io::Read;
     use std::path::{Path, PathBuf};
@@ -1416,16 +1422,70 @@ mod gravacao {
         }
     }
 
-    /// Fim da conexão: sobe a gravação desta pasta numa thread própria (a do io_loop acaba).
+    /// Fim da conexão: põe a gravação desta pasta na fila e acorda o envio, numa thread
+    /// própria (a do io_loop acaba).
     pub fn enviar_gravacao_ao_fim(rustdesk_id: String, pasta: String) {
         std::thread::spawn(move || {
-            if let Err(e) = enviar_gravacao(&rustdesk_id, &pasta) {
-                log::warn!("Infinity: gravação não enviada: {}", e);
+            if let Err(e) = enfileirar_gravacao(&rustdesk_id, &pasta) {
+                log::warn!("Infinity: gravação não entrou na fila de envio: {}", e);
             }
+            acordar_fila();
         });
     }
 
-    fn enviar_gravacao(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
+    /// Ao abrir o programa: reenvia o que ficou na fila (dá um tempo para a rede subir).
+    pub fn retomar_gravacoes_pendentes() {
+        std::thread::spawn(|| {
+            std::thread::sleep(ESPERA_AO_ABRIR);
+            acordar_fila();
+        });
+    }
+
+    const ESPERA_AO_ABRIR: Duration = Duration::from_secs(20);
+    /// Entre duas rodadas da fila, no máximo isto (a gravação nova não espera a espera longa).
+    const ESPERA_MAXIMA_DA_RODADA: i64 = 60;
+    const NOME_DA_FILA: &str = "infinity_gravacoes_pendentes.json";
+
+    /// Uma thread da fila por vez neste processo.
+    static TRABALHANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Leitura-alteração-escrita do arquivo da fila.
+    static TRAVA_DA_FILA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn agora() -> i64 {
+        hbb_common::chrono::Utc::now().timestamp()
+    }
+
+    fn caminho_da_fila() -> PathBuf {
+        Config::path(NOME_DA_FILA)
+    }
+
+    fn ler_fila() -> Vec<fila::Pendente> {
+        match std::fs::read_to_string(caminho_da_fila()) {
+            Ok(t) => fila::ler(&t),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Lê, altera e grava a fila (arquivo temporário + rename: nunca meio escrito).
+    fn alterar_fila<R>(f: impl FnOnce(&mut Vec<fila::Pendente>) -> R) -> R {
+        let _trava = TRAVA_DA_FILA.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lista = ler_fila();
+        let r = f(&mut lista);
+        let caminho = caminho_da_fila();
+        let temporario = caminho.with_extension("json.tmp");
+        if let Some(dir) = caminho.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        let gravou = std::fs::write(&temporario, fila::escrever(&lista))
+            .and_then(|_| std::fs::rename(&temporario, &caminho));
+        if let Err(e) = gravou {
+            log::warn!("Infinity: fila de gravações não gravou: {:?}", e.kind());
+        }
+        r
+    }
+
+    /// Espera os gravadores fecharem e põe o maior MP4 da pasta na fila.
+    fn enfileirar_gravacao(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
         let dir = Path::new(pasta);
         // 1. Espera os gravadores fecharem (o `.parcial.mp4` vira `.mp4` no Drop).
         let t0 = Instant::now();
@@ -1452,70 +1512,136 @@ mod gravacao {
                 abertos
             );
         }
-        let (arquivo, tamanho) = prontos[0].clone();
-        log::info!("Infinity: gravação da conexão pronta ({} bytes); enviando", tamanho);
+        let (arquivo, tamanho) = &prontos[0];
+        log::info!(
+            "Infinity: gravação da conexão pronta ({} bytes); na fila de envio",
+            tamanho
+        );
+        let novo = fila::Pendente {
+            pasta: pasta.to_owned(),
+            arquivo: arquivo.to_string_lossy().to_string(),
+            rustdesk_id: rustdesk_id.to_owned(),
+            inicio: inicio_da_pasta(pasta).unwrap_or(0),
+            sessao: None,
+            tentativas: 0,
+            proxima_em: 0,
+            criado_em: agora(),
+        };
+        alterar_fila(|l| fila::adicionar(l, novo));
+        Ok(())
+    }
 
-        let token = token_do_tecnico().ok_or_else(|| anyhow!("técnico sem login no Infinity"))?;
+    /// Roda a fila numa thread própria, se ainda não estiver rodando neste processo. A thread
+    /// dorme entre as rodadas e acaba quando a fila esvazia.
+    fn acordar_fila() {
+        if TRABALHANDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| loop {
+            rodada_da_fila();
+            let proxima = fila::proxima_vez(&ler_fila());
+            let Some(proxima) = proxima else {
+                TRABALHANDO.store(false, std::sync::atomic::Ordering::SeqCst);
+                // Entrou alguém entre a leitura e o store: segue, se ninguém pegou a vez.
+                if ler_fila().is_empty()
+                    || TRABALHANDO.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                continue;
+            };
+            let espera = (proxima - agora()).clamp(1, ESPERA_MAXIMA_DA_RODADA);
+            std::thread::sleep(Duration::from_secs(espera as u64));
+        });
+    }
+
+    enum Passo {
+        /// Sai da fila; `apagar`: o arquivo local também (o core já tem a gravação).
+        Sair { apagar: bool },
+        /// Fica na fila com estes dados (sessão achada, tentativas, próxima vez).
+        Ficar(fila::Pendente),
+    }
+
+    fn rodada_da_fila() {
+        let lista = ler_fila();
+        if lista.is_empty() {
+            return;
+        }
+        for p in lista.into_iter().filter(|p| fila::na_hora(p, agora())) {
+            let passo = tentar_envio(p.clone());
+            if let Passo::Sair { apagar: true } = passo {
+                if let Err(e) = std::fs::remove_file(&p.arquivo) {
+                    log::warn!(
+                        "Infinity: gravação enviada, mas não apagada: {:?}",
+                        e.kind()
+                    );
+                }
+                std::fs::remove_dir(&p.pasta).ok(); // só se estiver vazia
+            }
+            alterar_fila(|l| {
+                let i = l.iter().position(|x| x.arquivo == p.arquivo);
+                match (i, passo) {
+                    (Some(i), Passo::Sair { .. }) => {
+                        l.remove(i);
+                    }
+                    (Some(i), Passo::Ficar(novo)) => l[i] = novo,
+                    (None, _) => {}
+                }
+            });
+        }
+    }
+
+    /// Uma tentativa de envio de um pendente: nada aqui apaga arquivo nem mexe na fila.
+    fn tentar_envio(mut p: fila::Pendente) -> Passo {
+        let tamanho = match std::fs::metadata(&p.arquivo) {
+            Ok(m) => m.len(),
+            Err(_) => {
+                log::warn!("Infinity: gravação da fila não está mais no disco; sai da fila");
+                return Passo::Sair { apagar: false };
+            }
+        };
+        if fila::vencida(&p, agora()) {
+            log::warn!("Infinity: gravação na fila há mais de 8 dias; sai da fila e o arquivo fica na pasta");
+            return Passo::Sair { apagar: false };
+        }
+        let adiar = |mut p: fila::Pendente, motivo: &str| {
+            fila::adiar(&mut p, agora());
+            log::info!(
+                "Infinity: gravação não enviada agora ({}); tentativa {}, de novo em {} s",
+                motivo,
+                p.tentativas,
+                fila::espera_apos(p.tentativas)
+            );
+            Passo::Ficar(p)
+        };
+        let Some(token) = token_do_tecnico() else {
+            return adiar(p, "técnico sem login no Infinity");
+        };
         let base = api_base();
         if base.is_empty() {
-            bail!("sem API do Infinity");
+            return adiar(p, "sem API do Infinity");
         }
         let autorizacao = ("Authorization".to_owned(), format!("Bearer {}", token));
-        let sem_corpo = || -> ResultType<Option<reqwest::blocking::Body>> { Ok(None) };
 
-        // 3. A empresa ainda grava, e o teto.
-        let r = requisicao_estrita_bloqueante(
-            "get",
-            &format!("{}/api/gravacao/config", base),
-            &[autorizacao.clone()],
-            &sem_corpo,
-            TEMPO_LIMITE,
-        )?;
-        let config = (r.status == 200)
-            .then(|| ler_config_da_gravacao(&r.corpo))
-            .flatten()
-            .ok_or_else(|| anyhow!("configuração de gravação indisponível (status {})", r.status))?;
-        if !config.gravar {
-            bail!("a empresa deixou de gravar; o arquivo fica na pasta");
-        }
-        if config.max_bytes > 0 && tamanho > config.max_bytes {
-            bail!(
-                "gravação de {} bytes acima do teto de {}; o arquivo fica na pasta",
-                tamanho,
-                config.max_bytes
-            );
-        }
-
-        // 4. A sessão do Infinity (a auditoria do computador pode chegar um pouco depois).
-        let inicio = inicio_da_pasta(pasta).unwrap_or(0);
-        let mut sessao = None;
-        for tentativa in 0..4 {
-            if tentativa > 0 {
-                std::thread::sleep(Duration::from_secs(5));
-            }
-            let r = requisicao_estrita_bloqueante(
-                "get",
-                &format!("{}/api/sessoes/recentes", base),
-                &[autorizacao.clone()],
-                &sem_corpo,
-                TEMPO_LIMITE,
-            )?;
-            if r.status == 200 {
-                sessao = escolher_sessao(&r.corpo, rustdesk_id, inicio);
-                if sessao.is_some() {
-                    break;
-                }
+        // A sessão do Infinity (a auditoria do computador pode chegar um pouco depois).
+        if p.sessao.is_none() {
+            match buscar_sessao(&base, &autorizacao, &p.rustdesk_id, p.inicio) {
+                Some(s) => p.sessao = Some(s),
+                None => return adiar(p, "sessão do Infinity ainda não encontrada"),
             }
         }
-        let sessao = sessao.ok_or_else(|| anyhow!("sessão do Infinity não encontrada; o arquivo fica na pasta"))?;
+        let Some(sessao) = p.sessao.clone() else {
+            return adiar(p, "sem sessão");
+        };
 
-        // 5. Sobe em fluxo; 503 ou rede: tenta de novo (o core pede "tente de novo").
+        // Sobe em fluxo, sem carregar o arquivo na memória.
         let fronteira = format!(
             "infinity-{}",
             &sha256_hex(&format!("{}{}{:?}", sessao, tamanho, Instant::now()))[..32]
         );
         let (antes, depois) = moldura_multipart(&fronteira);
         let total = antes.len() as u64 + tamanho + depois.len() as u64;
+        let arquivo = p.arquivo.clone();
         let corpo = || -> ResultType<Option<reqwest::blocking::Body>> {
             let f = std::fs::File::open(&arquivo)?;
             let leitor = std::io::Cursor::new(antes.clone().into_bytes())
@@ -1524,42 +1650,73 @@ mod gravacao {
             Ok(Some(reqwest::blocking::Body::sized(leitor, total)))
         };
         let cabecalhos = [
-            autorizacao.clone(),
+            autorizacao,
             (
                 "Content-Type".to_owned(),
                 format!("multipart/form-data; boundary={}", fronteira),
             ),
         ];
         let url = format!("{}/api/sessoes/{}/gravacao", base, sessao);
-        for (n, espera) in [0u64, 15, 60].iter().enumerate() {
-            if *espera > 0 {
-                std::thread::sleep(Duration::from_secs(*espera));
+        let r = match requisicao_estrita_bloqueante(
+            "post",
+            &url,
+            &cabecalhos,
+            &corpo,
+            TEMPO_LIMITE_UPLOAD,
+        ) {
+            Ok(r) => r,
+            Err(_) => return adiar(p, "falha de rede"),
+        };
+        match fila::classificar(r.status, &r.corpo, tamanho) {
+            fila::Desfecho::Enviada => {
+                log::info!("Infinity: gravação da sessão enviada ({} bytes)", tamanho);
+                Passo::Sair { apagar: true }
             }
-            match requisicao_estrita_bloqueante("post", &url, &cabecalhos, &corpo, TEMPO_LIMITE_UPLOAD) {
-                Ok(r) if (200..300).contains(&r.status) => {
-                    log::info!("Infinity: gravação da sessão enviada ({} bytes)", tamanho);
-                    if let Err(e) = std::fs::remove_file(&arquivo) {
-                        log::warn!("Infinity: gravação enviada, mas não apagada: {:?}", e.kind());
-                    }
-                    std::fs::remove_dir(dir).ok();
-                    return Ok(());
-                }
-                Ok(r) if r.status == 503 => {
-                    log::warn!("Infinity: storage indisponível na tentativa {} da gravação", n + 1);
-                }
-                Ok(r) => {
-                    bail!(
-                        "o Infinity recusou a gravação (status {}: {}); o arquivo fica na pasta",
-                        r.status,
-                        mensagem_de_erro(&r.corpo)
-                    );
-                }
-                Err(_) => {
-                    log::warn!("Infinity: falha de rede na tentativa {} da gravação", n + 1);
-                }
+            fila::Desfecho::JaEnviadaEstaMesma => {
+                log::info!("Infinity: a gravação desta sessão já estava no Infinity (mesmo tamanho); apagada daqui");
+                Passo::Sair { apagar: true }
+            }
+            fila::Desfecho::JaEnviadaOutra => {
+                log::warn!("Infinity: a sessão já tem outra gravação no Infinity; sai da fila e o arquivo fica na pasta");
+                Passo::Sair { apagar: false }
+            }
+            fila::Desfecho::Recusada => {
+                log::warn!(
+                    "Infinity: o Infinity recusou a gravação (status {}: {}); sai da fila e o arquivo fica na pasta",
+                    r.status,
+                    mensagem_de_erro(&r.corpo)
+                );
+                Passo::Sair { apagar: false }
+            }
+            fila::Desfecho::TentarDepois => adiar(p, &format!("status {}", r.status)),
+        }
+    }
+
+    /// A sessão desta gravação entre as do técnico que ainda aceitam gravação (7 dias). Core
+    /// antigo, sem essa lista (404): as recentes (15 min).
+    fn buscar_sessao(
+        base: &str,
+        autorizacao: &(String, String),
+        rustdesk_id: &str,
+        inicio: i64,
+    ) -> Option<String> {
+        let sem_corpo = || -> ResultType<Option<reqwest::blocking::Body>> { Ok(None) };
+        for rota in ["sem-gravacao", "recentes"] {
+            let r = requisicao_estrita_bloqueante(
+                "get",
+                &format!("{}/api/sessoes/{}", base, rota),
+                std::slice::from_ref(autorizacao),
+                &sem_corpo,
+                TEMPO_LIMITE,
+            )
+            .ok()?;
+            match r.status {
+                200 => return escolher_sessao(&r.corpo, rustdesk_id, inicio),
+                404 => continue,
+                _ => return None,
             }
         }
-        bail!("gravação não enviada depois de 3 tentativas; o arquivo fica na pasta")
+        None
     }
 }
 
