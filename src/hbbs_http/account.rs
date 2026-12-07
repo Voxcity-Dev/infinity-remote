@@ -264,10 +264,7 @@ impl OidcSession {
                 Ok(HbbHttpResponse::<_>::Data(auth_body)) => {
                     if auth_body.r#type == "access_token" {
                         if remember_me {
-                            LocalConfig::set_option(
-                                "access_token".to_owned(),
-                                auth_body.access_token.clone(),
-                            );
+                            crate::infinity::guardar_token(&auth_body.access_token);
                             LocalConfig::set_option(
                                 "user_info".to_owned(),
                                 serde_json::json!({

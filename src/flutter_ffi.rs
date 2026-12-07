@@ -1851,6 +1851,7 @@ pub fn main_start_dbus_server() {
 }
 
 pub fn main_save_ab(json: String) {
+    let json = crate::infinity::cache_sem_token(json);
     if json.len() > 1024 {
         std::thread::spawn(|| {
             config::Ab::store(json);
@@ -1865,10 +1866,17 @@ pub fn main_clear_ab() {
 }
 
 pub fn main_load_ab() -> String {
-    serde_json::to_string(&config::Ab::load()).unwrap_or_default()
+    let mut ab = config::Ab::load();
+    // A interface confere o cache pelo token cru; no disco fica só a impressão (#51392).
+    let token = crate::infinity::token_guardado();
+    if crate::infinity::cache_do_token(&ab.access_token, &token) {
+        ab.access_token = token;
+    }
+    serde_json::to_string(&ab).unwrap_or_default()
 }
 
 pub fn main_save_group(json: String) {
+    let json = crate::infinity::cache_sem_token(json);
     if json.len() > 1024 {
         std::thread::spawn(|| {
             config::Group::store(json);
@@ -1883,7 +1891,12 @@ pub fn main_clear_group() {
 }
 
 pub fn main_load_group() -> String {
-    serde_json::to_string(&config::Group::load()).unwrap_or_default()
+    let mut group = config::Group::load();
+    let token = crate::infinity::token_guardado();
+    if crate::infinity::cache_do_token(&group.access_token, &token) {
+        group.access_token = token;
+    }
+    serde_json::to_string(&group).unwrap_or_default()
 }
 
 pub fn session_send_pointer(session_id: SessionID, msg: String) {

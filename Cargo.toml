@@ -102,6 +102,8 @@ system_shutdown = "4.0"
 qrcode-generator = "4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Infinity Remote (#51392): o token irm_ do técnico no cofre do sistema (Credential Manager).
+keyring = { version = "3", features = ["windows-native"] }
 winapi = { version = "0.3", features = [
     "winuser",
     "wincrypt",
@@ -143,6 +145,8 @@ tauri-winrt-notification = "0.1"
 runas = "1.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Infinity Remote (#51392): o token irm_ do técnico no Keychain.
+keyring = { version = "3", features = ["apple-native"] }
 objc = "0.2"
 cocoa = "0.24"
 dispatch = "0.2"
@@ -181,6 +185,8 @@ async-process = "1.7"
 evdev = { git="https://github.com/rustdesk-org/evdev" }
 dbus = "0.9"
 dbus-crossroads = "0.5"
+# Infinity Remote (#51392): o token irm_ do técnico no Secret Service (pelo libdbus que já vem).
+keyring = { version = "3", features = ["sync-secret-service"] }
 pam = { git="https://github.com/rustdesk-org/pam" }
 x11-clipboard = {git="https://github.com/clslaid/x11-clipboard", branch = "feat/store-batch", optional = true}
 x11rb =  {version = "0.12", features = ["all-extensions"], optional = true}

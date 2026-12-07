@@ -6,8 +6,8 @@
 // - consentimento "técnicos da empresa acessam sem alguém aqui": pergunta única no
 //   computador atendido, revogável em Configurações › Segurança. Só com o nome da
 //   empresa (cabeçalho x-infinity-empresa, validado no core) na pergunta, e a resposta
-//   vale para aquele nome: um convite repassado por outra empresa não aparece como "a
-//   empresa que atende você" (Card VoxPlan #34143, A1).
+//   vale para o ID da empresa (x-infinity-empresa-id): empresas homônimas ou renomeadas
+//   não herdam o "sim", e o core confere o mesmo id (Card VoxPlan #34143 A1, #51392).
 // - "Ligado a <empresa>" fixo na janela principal; o aviso de cada sessão sem ninguém
 //   (gerenciador de conexões) também diz a empresa.
 // - "O que foi feito?": ao encerrar a sessão, o técnico pode anotar o que fez; vai
@@ -43,11 +43,16 @@ const kInfinityOpcaoTrocaDeChave = 'infinity-chave-troca';
 const kInfinityOpcaoLocalAvisoChave = 'infinity-aviso-chave-dispensado';
 
 const kInfinityOpcaoEmpresa = 'infinity-empresa';
+// O id (tenant_id) da empresa; só o serviço grava (src/infinity.rs, OPCAO_EMPRESA_ID).
+const kInfinityOpcaoEmpresaId = 'infinity-empresa-id';
 const kInfinityOpcaoErro = 'infinity-erro';
 const kInfinityOpcaoTentarAgora = 'infinity-tentar-agora';
 const kInfinityOpcaoSemNinguem = 'infinity-acesso-sem-ninguem';
 // O nome da empresa que a pessoa viu ao responder (src/infinity.rs, OPCAO_SEM_NINGUEM_EMPRESA).
 const kInfinityOpcaoSemNinguemEmpresa = 'infinity-acesso-sem-ninguem-empresa';
+// O id da empresa da pergunta respondida: é ele que decide (OPCAO_SEM_NINGUEM_EMPRESA_ID).
+const kInfinityOpcaoSemNinguemEmpresaId =
+    'infinity-acesso-sem-ninguem-empresa-id';
 const kInfinityOpcaoLocalPedido = 'infinity-pedido';
 const kInfinityOQueFoiFeitoMax = 500;
 
@@ -109,34 +114,50 @@ bool infinityComputadorNaEmpresa() =>
 String infinityEmpresa() =>
     bind.mainGetOptionSync(key: kInfinityOpcaoEmpresa).trim();
 
-/// A resposta ao consentimento foi dada com o nome da empresa de hoje na tela.
+/// O id da empresa que o Infinity mandou, ou vazio.
+String infinityEmpresaId() =>
+    bind.mainGetOptionSync(key: kInfinityOpcaoEmpresaId).trim();
+
+/// A resposta ao consentimento foi dada para a empresa (pelo id) de hoje.
 bool _respostaDaEmpresaDeHoje() {
-  final empresa = infinityEmpresa();
-  return empresa.isNotEmpty &&
-      bind.mainGetOptionSync(key: kInfinityOpcaoSemNinguemEmpresa).trim() ==
-          empresa;
+  final id = infinityEmpresaId();
+  return id.isNotEmpty &&
+      bind.mainGetOptionSync(key: kInfinityOpcaoSemNinguemEmpresaId).trim() ==
+          id;
 }
 
-/// Igual ao serviço (src/infinity.rs, consentimento_dado): "sim", com nome, da empresa de hoje.
+/// Igual ao serviço (src/infinity.rs, consentimento_dado): "sim" para o id da empresa de hoje.
 bool infinityConsentimentoDado() =>
     bind.mainGetOptionSync(key: kInfinityOpcaoSemNinguem) == 'Y' &&
     _respostaDaEmpresaDeHoje();
 
-/// Grava a resposta junto com o nome que estava na tela. Sem nome, não grava "sim".
-/// A resposta vai ANTES do nome: entre as duas gravações (ou se a segunda se perder), o
-/// que fica é a resposta nova com o nome antigo, que não vale para a empresa de hoje. Na
-/// ordem inversa, o "sim" antigo ficaria valendo para o nome novo.
-Future<void> infinityGravarConsentimento(bool permitido) async {
+/// Grava a resposta junto com o id da empresa que estava na tela (e o nome, só de registro).
+/// Sem nome ou sem id, não grava "sim". A resposta vai ANTES do id: entre as duas gravações
+/// (ou se a segunda se perder), o que fica é a resposta nova com o id antigo, que não vale
+/// para a empresa de hoje. Na ordem inversa, o "sim" antigo valeria para a empresa nova.
+/// `idNaTela`/`empresaNaTela`: a empresa que a pergunta mostrou; se já não for a de hoje,
+/// nada é gravado (a resposta era para a de antes).
+Future<void> infinityGravarConsentimento(bool permitido,
+    {String? idNaTela, String? empresaNaTela}) async {
   final empresa = infinityEmpresa();
-  if (permitido && empresa.isEmpty) return;
+  final id = infinityEmpresaId();
+  if ((idNaTela != null && idNaTela != id) ||
+      (empresaNaTela != null && empresaNaTela != empresa)) {
+    return;
+  }
+  if (permitido && (empresa.isEmpty || id.isEmpty)) return;
   await bind.mainSetOption(
       key: kInfinityOpcaoSemNinguem, value: permitido ? 'Y' : 'N');
+  await bind.mainSetOption(key: kInfinityOpcaoSemNinguemEmpresaId, value: id);
   await bind.mainSetOption(key: kInfinityOpcaoSemNinguemEmpresa, value: empresa);
 }
 
-/// Dá para oferecer o consentimento: o computador está numa empresa e o nome dela chegou.
+/// Dá para oferecer o consentimento: o computador está numa empresa e o nome e o id dela
+/// chegaram.
 bool infinityConsentimentoDisponivel() =>
-    infinityComputadorNaEmpresa() && infinityEmpresa().isNotEmpty;
+    infinityComputadorNaEmpresa() &&
+    infinityEmpresa().isNotEmpty &&
+    infinityEmpresaId().isNotEmpty;
 
 /// Rótulo da opção em Configurações: "Técnicos de <empresa> acessam este computador sem
 /// ninguém na frente". Sem o nome, diz que a opção espera o nome (e ela fica desligada).
@@ -151,7 +172,7 @@ String infinityTextoDoConsentimento() {
 
 bool _consentimentoPerguntado = false;
 bool _consentimentoAberto = false;
-// O nome da empresa na última vez que o relógio olhou: mudou, a pergunta pode voltar.
+// O id e o nome da empresa na última vez que o relógio olhou: mudou, a pergunta pode voltar.
 String _empresaVista = '';
 const _kTagConsentimento = 'infinity-consentimento';
 
@@ -170,7 +191,7 @@ void infinityTalvezPerguntarConsentimento() {
     _consentimentoPerguntado = false;
     return;
   }
-  final empresaAgora = infinityEmpresa();
+  final empresaAgora = '${infinityEmpresaId()}|${infinityEmpresa()}';
   if (empresaAgora != _empresaVista) {
     _empresaVista = empresaAgora;
     if (!_consentimentoAberto) _consentimentoPerguntado = false;
@@ -189,6 +210,7 @@ void infinityTalvezPerguntarConsentimento() {
     return;
   }
   final empresaNaTela = infinityEmpresa();
+  final idNaTela = infinityEmpresaId();
   _consentimentoPerguntado = true;
   _consentimentoAberto = true;
   gFFI.dialogManager.show((setState, close, context) {
@@ -200,14 +222,16 @@ void infinityTalvezPerguntarConsentimento() {
         close();
         return;
       }
-      // O nome mudou com a pergunta aberta: a resposta era para o nome de antes.
-      if (infinityEmpresa() != empresaNaTela) {
+      // A empresa mudou com a pergunta aberta: a resposta era para a de antes.
+      if (infinityEmpresa() != empresaNaTela ||
+          infinityEmpresaId() != idNaTela) {
         _consentimentoAberto = false;
         _consentimentoPerguntado = false;
         close();
         return;
       }
-      await infinityGravarConsentimento(permitido);
+      await infinityGravarConsentimento(permitido,
+          idNaTela: idNaTela, empresaNaTela: empresaNaTela);
       _consentimentoAberto = false;
       close();
     }

@@ -3671,9 +3671,9 @@ pub async fn handle_hash(
 
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
-    let access_token = LocalConfig::get_option("access_token");
+    let access_token = crate::infinity::token_guardado();
     let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
+    if crate::infinity::cache_do_token(&ab.access_token, &access_token) {
         let id = lc.read().unwrap().id.clone();
         if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
             if let Some(p) = ab
