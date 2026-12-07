@@ -214,6 +214,9 @@ pub fn core_main() -> Option<Vec<String>> {
             hbb_common::config::PeerConfig::preload_peers();
         }
         std::thread::spawn(move || crate::start_server(false, no_server));
+        // Infinity Remote (#51388): reenvia as gravações que não subiram ao fim da sessão.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::infinity::retomar_gravacoes_pendentes();
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
