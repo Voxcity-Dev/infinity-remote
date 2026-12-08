@@ -219,6 +219,31 @@ class TestVerificarAssinatura(unittest.TestCase):
         meta = assinatura.extrair_metadados_signtool(saida_com_cross)
         self.assertEqual(meta["editor"], "Voxcity Tecnologia Ltda")
 
+    def test_preparar_pkcs11_usa_barras_normais(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            dll = raiz / "ssign_pkcs11.dll"
+            dll.write_bytes(b"MZ")
+            cfg = raiz / "out" / "pkcs11.cfg"
+            assinatura.preparar_pkcs11_cfg(dll, cfg)
+            texto = cfg.read_text(encoding="utf-8")
+            self.assertIn("name = ssign\n", texto)
+            self.assertIn("library = ", texto)
+            self.assertNotIn("\\", texto)
+
+    def test_conferir_saida_rejeita_unsigned_em_build_assinado(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pasta = Path(tmp)
+            (pasta / "infinity-remote-1.4.9-x86_64-prod.exe").write_bytes(b"MZ")
+            (pasta / "infinity-remote-1.4.9-x86_64-prod.msi").write_bytes(b"MSI")
+            arqs = assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
+            self.assertEqual(len(arqs), 2)
+
+            (pasta / "infinity-remote-1.4.9-x86_64-prod-unsigned.exe").write_bytes(b"MZ")
+            with self.assertRaises(RuntimeError) as ctx:
+                assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
+            self.assertIn("-unsigned", str(ctx.exception))
+
     def test_ordenacao_versao_windows_kit(self) -> None:
         self.assertGreater(
             assinatura._versao_windows_kit(

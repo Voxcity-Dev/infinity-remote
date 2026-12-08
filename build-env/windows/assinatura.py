@@ -272,6 +272,46 @@ def verificar_varios(
     return resultados
 
 
+def preparar_pkcs11_cfg(modulo: Path, saida_cfg: Path) -> Path:
+    """Grava arquivo de configuracao SunPKCS11 com barras '/' (exigido por Java properties no Windows)."""
+    if not modulo.is_file():
+        raise FileNotFoundError(f"modulo PKCS#11 nao encontrado: {modulo}")
+    caminho_java = modulo.resolve().as_posix()
+    saida_cfg.parent.mkdir(parents=True, exist_ok=True)
+    saida_cfg.write_text(
+        f"name = ssign\nlibrary = {caminho_java}\n",
+        encoding="utf-8",
+    )
+    return saida_cfg
+
+
+def conferir_saida(pasta: Path, versao: str, ambiente: str, assinado: bool) -> list[Path]:
+    """Confere artefatos finais em SignOutput e garante ausencia de -unsigned quando assinado/prod."""
+    if not pasta.is_dir():
+        raise FileNotFoundError(f"pasta de saida nao encontrada: {pasta}")
+    if ambiente == "prod" and not assinado:
+        raise ValueError("build ambiente=prod exige assinado=true")
+
+    esperados = [
+        pasta / nome_artefato(versao, ambiente, "exe", assinado),
+        pasta / nome_artefato(versao, ambiente, "msi", assinado),
+    ]
+    for arq in esperados:
+        if not arq.is_file() or arq.stat().st_size <= 0:
+            raise RuntimeError(f"artefato esperado ausente ou vazio: {arq}")
+
+    if assinado:
+        sobras_unsigned = sorted(
+            p.name for p in pasta.iterdir() if p.is_file() and "-unsigned" in p.name.lower()
+        )
+        if sobras_unsigned:
+            raise RuntimeError(
+                f"artefato -unsigned proibido em build assinado: {', '.join(sobras_unsigned)}"
+            )
+
+    return esperados
+
+
 def _parse_bool(valor: str) -> bool:
     baixo = valor.strip().lower()
     if baixo in {"true", "1", "sim", "yes"}:
@@ -310,9 +350,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Uso restrito a testes locais; nunca usar no workflow de release.",
     )
 
+    p_pkcs11 = sub.add_parser("preparar-pkcs11", help="Gera pkcs11.cfg para jsign/SunPKCS11.")
+    p_pkcs11.add_argument("--modulo", required=True, type=Path)
+    p_pkcs11.add_argument("--saida-cfg", required=True, type=Path)
+
+    p_saida = sub.add_parser("conferir-saida", help="Confere artefatos finais em SignOutput.")
+    p_saida.add_argument("--pasta", required=True, type=Path)
+    p_saida.add_argument("--versao", required=True)
+    p_saida.add_argument("--ambiente", required=True, choices=("homolog", "prod"))
+    p_saida.add_argument("--assinado", required=True, type=_parse_bool)
+
     args = parser.parse_args(argv)
 
     try:
+        if args.comando == "preparar-pkcs11":
+            cfg = preparar_pkcs11_cfg(args.modulo, args.saida_cfg)
+            print(cfg)
+            return 0
+
+        if args.comando == "conferir-saida":
+            arqs = conferir_saida(args.pasta, args.versao, args.ambiente, args.assinado)
+            for arq in arqs:
+                print(f"OK {arq.name} ({arq.stat().st_size} B)")
+            return 0
+
         if args.comando == "listar":
             alvos = listar_alvos_internos(args.pasta, modo=args.modo)
             linhas = [str(p) for p in alvos]
