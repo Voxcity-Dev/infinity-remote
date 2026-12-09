@@ -289,9 +289,18 @@ jobs:
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
           CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
           SIGN_EXPECTED_PUBLISHER: ${{ vars.SIGN_EXPECTED_PUBLISHER }}
+          XDG_RUNTIME_DIR: ${{ runner.temp }}\ssign-cache
         run: |
           set -euo pipefail
-          mapfile -t ALVOS < <(python3 build-env/windows/assinatura.py listar --pasta rustdesk --modo completo | tr -d '\r')
+          python3 build-env/windows/assinatura.py listar \
+            --pasta rustdesk \
+            --modo completo \
+            --saida-lista "$RUNNER_TEMP/alvos-pe.txt" >/dev/null
+          mapfile -t ALVOS < <(tr -d '\r' < "$RUNNER_TEMP/alvos-pe.txt")
+          if [ "${#ALVOS[@]}" -eq 0 ]; then
+            echo "ERRO: nenhum binario PE interno retornado por assinatura.py listar." >&2
+            exit 1
+          fi
           echo "Assinando ${#ALVOS[@]} binario(s) interno(s) PE..."
           "$SIGN_TOOLS/ssign.exe" \
             -n "Infinity Remote" \
@@ -358,6 +367,7 @@ jobs:
         env:
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
           CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+          XDG_RUNTIME_DIR: ${{ runner.temp }}\ssign-cache
         run: |
           $ErrorActionPreference = 'Stop'
           $exePath = Resolve-Path "./SignOutput/$($env:EXE_NAME)"
@@ -381,9 +391,11 @@ jobs:
         env:
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
           CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+          XDG_RUNTIME_DIR: ${{ runner.temp }}\ssign-cache
         run: |
           set -euo pipefail
           openssl x509 -inform DER -in "$RUNNER_TEMP/leaf.der" -out "$RUNNER_TEMP/leaf.pem"
+          openssl verify -partial_chain -purpose any -CAfile "build-env/windows/certum-ccsca2021.pem" "$RUNNER_TEMP/leaf.pem"
           openssl crl2pkcs7 -nocrl \
             -certfile "$RUNNER_TEMP/leaf.pem" \
             -certfile "build-env/windows/certum-ccsca2021.pem" \
@@ -400,10 +412,18 @@ jobs:
             --alias "Certum SimplySign (ssign)" \
             --certfile "$RUNNER_TEMP/chain.p7b" \
             --alg SHA-256 \
+            --tsmode RFC3161 \
+            --tsretries 3 \
             --tsaurl "$CERTUM_TSA_URL" \
             --name "Infinity Remote" \
             --url "https://infinity.voxcity.com.br" \
             "./SignOutput/$MSI_NAME"
+
+      - name: Limpar cache temporario de sessao Certum
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'ssign-cache')
 
       - name: Verificacao obrigatoria (signtool verify /pa /tw + sem -unsigned)
         shell: bash
