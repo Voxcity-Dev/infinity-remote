@@ -3,19 +3,24 @@
 # src/common.rs) via build-env/<ambiente>.env.
 #
 # Assinatura digital (Certum Standard OV Cloud / SimplySign):
-# - Isolada no job `package-and-sign-windows-x64` atras do GitHub Environment
-#   protegido `windows-signing` (secrets CERTUM_EMAIL e CERTUM_OTP nunca ficam
-#   visiveis no job de compilacao que baixa dependencias externas).
+# - Isolada em dois jobs dedicados atras do GitHub Environment protegido
+#   `windows-signing` (`sign-internals-windows-x64` e `sign-installers-windows-x64`),
+#   sem pip/cargo/nuget/msbuild nem cache compartilhado nos jobs que leem
+#   CERTUM_EMAIL e CERTUM_OTP.
 # - Binarios internos PE (./rustdesk, exceto drivers terceiros usbmmidd_v2 e
 #   RustDeskPrinterDriver) e o .exe final sao assinados por `ssign` (v0.1.12,
 #   SHA256 fixado) com timestamp RFC 3161 (http://time.certum.pl/).
-# - O .msi final e assinado por `jsign` (7.5, SHA256 fixado) + `ssign_pkcs11.dll`
-#   (v0.1.12, SHA256 fixado) + cadeia completa (folha + certum-ccsca2021.pem)
-#   com timestamp RFC 3161.
-# - Todo binario assinado passa por `signtool verify /pa /tw /v` via
-#   `build-env/windows/assinatura.py`; `ambiente=prod` recusa `assinar=false`
-#   e bloqueia qualquer artefato `-unsigned` ou assinatura/timestamp invalido.
+# - O .msi final e assinado por `jsign` (7.5, SHA256 fixado, --tsmode RFC3161)
+#   + `ssign_pkcs11.dll` (v0.1.12, SHA256 fixado) + cadeia validada
+#   (folha + certum-ccsca2021.pem) com Java 17+.
+# - Todo binario assinado passa por `signtool verify /pa /tw /v` exigindo SHA-256
+#   e timestamp RFC 3161 via `build-env/windows/assinatura.py`; `ambiente=prod`
+#   recusa `assinar=false`, bloqueia `-unsigned` ou arquivos extras em SignOutput
+#   e remove todos os artefatos `staging-*` ao fim do run (`cleanup-staging-artifacts`).
 name: Infinity Windows x64 (dispatch)
+
+permissions:
+  contents: read
 
 on:
   workflow_dispatch:
@@ -91,6 +96,12 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
+
+      - name: Testar utilitario de assinatura no Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B build-env/windows/test_assinatura.py -v
 
       # Servidor, chave publica e API do build-env/<ambiente>.env, conferidos pelo
       # carregador unico; seguem para os passos seguintes pelo GITHUB_ENV.
@@ -213,18 +224,21 @@ jobs:
           name: topmostwindow-artifacts-x64
           path: "./rustdesk"
 
-      - name: Upload unsigned folder
+      - name: Upload staging PE folder
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: infinity-remote-unsigned-windows-x86_64-${{ inputs.ambiente }}
+          name: staging-pe-windows-x86_64-${{ inputs.ambiente }}
           path: rustdesk
+          retention-days: 1
 
-  package-and-sign-windows-x64:
-    name: Assinar e empacotar Windows x64 (${{ inputs.ambiente }})
+  sign-internals-windows-x64:
+    name: Assinar binarios PE internos (${{ inputs.ambiente }})
     needs: [build-windows-x64]
     if: inputs.ambiente == 'prod' || inputs.assinar
     runs-on: windows-2022
     environment: windows-signing
+    permissions:
+      contents: read
     steps:
       - name: Conferir credenciais Certum SimplySign
         shell: bash
@@ -239,48 +253,35 @@ jobs:
           fi
           echo "OK: credenciais Certum presentes (email len=${#CERTUM_EMAIL}; otp len=${#CERTUM_OTP})"
 
-      - name: Checkout source code
+      - name: Checkout source code (sem submodulos)
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          submodules: recursive
+          submodules: false
 
-      - name: Download unsigned folder
+      - name: Download staging PE folder
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: infinity-remote-unsigned-windows-x86_64-${{ inputs.ambiente }}
+          name: staging-pe-windows-x86_64-${{ inputs.ambiente }}
           path: ./rustdesk
 
-      - name: Baixar e verificar SHA256 das ferramentas de assinatura (ssign + jsign)
+      - name: Baixar e verificar SHA256 do ssign
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tools = Join-Path $env:RUNNER_TEMP 'sign-tools'
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
 
-          function Download-Verified([string]$Uri, [string]$OutFile, [string]$ExpectedSha256) {
-            Invoke-WebRequest -Uri $Uri -OutFile $OutFile
-            $actual = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
-              throw "SHA256 divergente em $OutFile (obtido=$actual, esperado=$ExpectedSha256)"
-            }
-            Write-Host "OK SHA256 $OutFile ($actual)"
-          }
-
           $ssignZip = Join-Path $tools 'ssign.zip'
-          $pkcs11Zip = Join-Path $tools 'ssign-pkcs11.zip'
-          $jsignJar = Join-Path $tools 'jsign.jar'
-
-          Download-Verified "https://github.com/Le-Syl21/ssign/releases/download/$($env:SSIGN_VERSION)/ssign-windows-x86_64.zip" $ssignZip $env:SSIGN_WIN_ZIP_SHA256
-          Download-Verified "https://github.com/Le-Syl21/ssign/releases/download/$($env:SSIGN_VERSION)/ssign-pkcs11-windows-x86_64.zip" $pkcs11Zip $env:SSIGN_PKCS11_WIN_ZIP_SHA256
-          Download-Verified "https://github.com/ebourg/jsign/releases/download/$($env:JSIGN_VERSION)/jsign-$($env:JSIGN_VERSION).jar" $jsignJar $env:JSIGN_JAR_SHA256
+          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/$($env:SSIGN_VERSION)/ssign-windows-x86_64.zip" -OutFile $ssignZip
+          $actual = (Get-FileHash -Path $ssignZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SSIGN_WIN_ZIP_SHA256.ToLowerInvariant()) {
+            throw "SHA256 divergente em $ssignZip (obtido=$actual, esperado=$($env:SSIGN_WIN_ZIP_SHA256))"
+          }
+          Write-Host "OK SHA256 $ssignZip ($actual)"
 
           Expand-Archive -Path $ssignZip -DestinationPath $tools -Force
-          Expand-Archive -Path $pkcs11Zip -DestinationPath $tools -Force
-
-          foreach ($req in @('ssign.exe', 'ssign_pkcs11.dll', 'jsign.jar')) {
-            $p = Join-Path $tools $req
-            if (-not (Test-Path $p)) { throw "Ferramenta esperada nao encontrada apos extracao: $p" }
-          }
+          $ssignExe = Join-Path $tools 'ssign.exe'
+          if (-not (Test-Path $ssignExe)) { throw "Ferramenta esperada nao encontrada apos extracao: $ssignExe" }
           "SIGN_TOOLS=$tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Assinar binarios PE internos (./rustdesk) com ssign + RFC 3161
@@ -314,6 +315,38 @@ jobs:
           fi
           python3 build-env/windows/assinatura.py verificar "${VER_ARGS[@]}"
 
+      - name: Limpar cache temporario de sessao Certum
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'ssign-cache')
+
+      - name: Upload staging signed PE folder
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: staging-signed-pe-windows-x86_64-${{ inputs.ambiente }}
+          path: rustdesk
+          retention-days: 1
+
+  package-signed-internals-windows-x64:
+    name: Empacotar instaladores com PE assinados (${{ inputs.ambiente }})
+    needs: [sign-internals-windows-x64]
+    if: inputs.ambiente == 'prod' || inputs.assinar
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Download staging signed PE folder
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: staging-signed-pe-windows-x86_64-${{ inputs.ambiente }}
+          path: ./rustdesk
+
       - name: Install Rust toolchain (portable packer)
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -338,7 +371,6 @@ jobs:
           popd
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/$EXE_NAME"
-          printf 'EXE_NAME=%s\n' "$EXE_NAME" >> "$GITHUB_ENV"
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
@@ -349,18 +381,124 @@ jobs:
           AMBIENTE: ${{ inputs.ambiente }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $msiName = (python build-env/windows/assinatura.py nome-artefato --versao $env:VERSION --ambiente $env:AMBIENTE --ext msi --assinado true).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($msiName)) {
+            throw "Falha ao resolver nome do artefato MSI (rc=$LASTEXITCODE)"
+          }
           Copy-Item -Path ./rustdesk -Destination ./rustdesk-msi -Recurse -Force
           Move-Item -Path "./rustdesk-msi/rustdesk.exe" -Destination "./rustdesk-msi/Infinity Remote.exe" -Force
           pushd ./res/msi
           python preprocess.py --arp --app-name "Infinity Remote" --manufacturer "VoxCity" -d ../../rustdesk-msi
+          if ($LASTEXITCODE -ne 0) { throw "preprocess.py falhou (rc=$LASTEXITCODE)" }
           nuget restore msi.sln
+          if ($LASTEXITCODE -ne 0) { throw "nuget restore falhou (rc=$LASTEXITCODE)" }
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw "msbuild msi.sln falhou (rc=$LASTEXITCODE)" }
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
           if (-not $msi) { throw "Package.msi nao encontrado apos msbuild" }
           Move-Item -Path $msi.FullName -Destination "../../SignOutput/$msiName" -Force
           popd
-          "MSI_NAME=$msiName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Conferir saida de empacotamento antes da assinatura final
+        shell: bash
+        env:
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          set -euo pipefail
+          python3 build-env/windows/assinatura.py conferir-saida \
+            --pasta ./SignOutput \
+            --versao "$VERSION" \
+            --ambiente "$AMBIENTE" \
+            --assinado true
+
+      - name: Upload staging installers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: staging-installers-windows-x86_64-${{ inputs.ambiente }}
+          path: ./SignOutput/*
+          retention-days: 1
+
+  sign-installers-windows-x64:
+    name: Assinar instaladores finais .exe e .msi (${{ inputs.ambiente }})
+    needs: [package-signed-internals-windows-x64]
+    if: inputs.ambiente == 'prod' || inputs.assinar
+    runs-on: windows-2022
+    environment: windows-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Conferir credenciais Certum SimplySign
+        shell: bash
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERTUM_EMAIL:-}" ] || [ -z "${CERTUM_OTP:-}" ]; then
+            echo "ERRO: secrets CERTUM_EMAIL e CERTUM_OTP ausentes no Environment 'windows-signing'." >&2
+            exit 1
+          fi
+          echo "OK: credenciais Certum presentes (email len=${#CERTUM_EMAIL}; otp len=${#CERTUM_OTP})"
+
+      - name: Checkout source code (sem submodulos)
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: false
+
+      - name: Download staging installers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: staging-installers-windows-x86_64-${{ inputs.ambiente }}
+          path: ./SignOutput
+
+      - name: Resolver nomes esperados e conferir SignOutput
+        shell: bash
+        env:
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          set -euo pipefail
+          EXE_NAME=$(python3 build-env/windows/assinatura.py nome-artefato --versao "$VERSION" --ambiente "$AMBIENTE" --ext exe --assinado true | tr -d '\r')
+          MSI_NAME=$(python3 build-env/windows/assinatura.py nome-artefato --versao "$VERSION" --ambiente "$AMBIENTE" --ext msi --assinado true | tr -d '\r')
+          python3 build-env/windows/assinatura.py conferir-saida \
+            --pasta ./SignOutput \
+            --versao "$VERSION" \
+            --ambiente "$AMBIENTE" \
+            --assinado true
+          printf 'EXE_NAME=%s\nMSI_NAME=%s\n' "$EXE_NAME" "$MSI_NAME" >> "$GITHUB_ENV"
+
+      - name: Baixar e verificar SHA256 das ferramentas de assinatura (ssign + jsign)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'sign-tools'
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+
+          function Download-Verified([string]$Uri, [string]$OutFile, [string]$ExpectedSha256) {
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile
+            $actual = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+              throw "SHA256 divergente em $OutFile (obtido=$actual, esperado=$ExpectedSha256)"
+            }
+            Write-Host "OK SHA256 $OutFile ($actual)"
+          }
+
+          $ssignZip = Join-Path $tools 'ssign.zip'
+          $pkcs11Zip = Join-Path $tools 'ssign-pkcs11.zip'
+          $jsignJar = Join-Path $tools 'jsign.jar'
+
+          Download-Verified "https://github.com/Le-Syl21/ssign/releases/download/$($env:SSIGN_VERSION)/ssign-windows-x86_64.zip" $ssignZip $env:SSIGN_WIN_ZIP_SHA256
+          Download-Verified "https://github.com/Le-Syl21/ssign/releases/download/$($env:SSIGN_VERSION)/ssign-pkcs11-windows-x86_64.zip" $pkcs11Zip $env:SSIGN_PKCS11_WIN_ZIP_SHA256
+          Download-Verified "https://github.com/ebourg/jsign/releases/download/$($env:JSIGN_VERSION)/jsign-$($env:JSIGN_VERSION).jar" $jsignJar $env:JSIGN_JAR_SHA256
+
+          Expand-Archive -Path $ssignZip -DestinationPath $tools -Force
+          Expand-Archive -Path $pkcs11Zip -DestinationPath $tools -Force
+
+          foreach ($req in @('ssign.exe', 'ssign_pkcs11.dll', 'jsign.jar')) {
+            $p = Join-Path $tools $req
+            if (-not (Test-Path $p)) { throw "Ferramenta esperada nao encontrada apos extracao: $p" }
+          }
+          "SIGN_TOOLS=$tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Assinar .exe final (ssign + RFC 3161) e extrair folha da cadeia
         shell: pwsh
@@ -405,7 +543,19 @@ jobs:
             --modulo "$SIGN_TOOLS/ssign_pkcs11.dll" \
             --saida-cfg "$RUNNER_TEMP/pkcs11.cfg"
 
-          java -jar "$SIGN_TOOLS/jsign.jar" \
+          JAVA_BIN=""
+          for home in "${JAVA_HOME_17_X64:-}" "${JAVA_HOME_21_X64:-}" "${JAVA_HOME:-}"; do
+            if [ -n "$home" ] && [ -f "$home/bin/java.exe" ]; then
+              JAVA_BIN="$home/bin/java.exe"
+              break
+            fi
+          done
+          if [ -z "$JAVA_BIN" ]; then
+            JAVA_BIN="$(command -v java)"
+          fi
+          "$JAVA_BIN" -version
+
+          "$JAVA_BIN" -jar "$SIGN_TOOLS/jsign.jar" \
             --storetype PKCS11 \
             --keystore "$RUNNER_TEMP/pkcs11.cfg" \
             --storepass "" \
@@ -425,7 +575,7 @@ jobs:
         run: |
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'ssign-cache')
 
-      - name: Verificacao obrigatoria (signtool verify /pa /tw + sem -unsigned)
+      - name: Verificacao obrigatoria (signtool verify /pa /tw SHA-256 + sem -unsigned)
         shell: bash
         env:
           AMBIENTE: ${{ inputs.ambiente }}
@@ -456,16 +606,18 @@ jobs:
     needs: [build-windows-x64]
     if: inputs.ambiente == 'homolog' && !inputs.assinar
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
 
-      - name: Download unsigned folder
+      - name: Download staging PE folder
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: infinity-remote-unsigned-windows-x86_64-homolog
+          name: staging-pe-windows-x86_64-homolog
           path: ./rustdesk
 
       - name: Install Rust toolchain (portable packer)
@@ -498,13 +650,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $msiName = (python build-env/windows/assinatura.py nome-artefato --versao $env:VERSION --ambiente homolog --ext msi --assinado false).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($msiName)) {
+            throw "Falha ao resolver nome do artefato MSI (rc=$LASTEXITCODE)"
+          }
           Copy-Item -Path ./rustdesk -Destination ./rustdesk-msi -Recurse -Force
           Move-Item -Path "./rustdesk-msi/rustdesk.exe" -Destination "./rustdesk-msi/Infinity Remote.exe" -Force
           pushd ./res/msi
           python preprocess.py --arp --app-name "Infinity Remote" --manufacturer "VoxCity" -d ../../rustdesk-msi
+          if ($LASTEXITCODE -ne 0) { throw "preprocess.py falhou (rc=$LASTEXITCODE)" }
           nuget restore msi.sln
+          if ($LASTEXITCODE -ne 0) { throw "nuget restore falhou (rc=$LASTEXITCODE)" }
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw "msbuild msi.sln falhou (rc=$LASTEXITCODE)" }
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
           if (-not $msi) { throw "Package.msi nao encontrado apos msbuild" }
           Move-Item -Path $msi.FullName -Destination "../../SignOutput/$msiName" -Force
@@ -526,3 +685,37 @@ jobs:
         with:
           name: infinity-remote-windows-x86_64-installers-homolog
           path: ./SignOutput/*
+
+  cleanup-staging-artifacts:
+    name: Limpar artefatos intermediarios (staging)
+    needs:
+      - build-windows-x64
+      - sign-internals-windows-x64
+      - package-signed-internals-windows-x64
+      - sign-installers-windows-x64
+      - package-unsigned-homolog-windows-x64
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Remover artefatos staging-* deste run
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            for (const art of data.artifacts) {
+              if (art.name.startsWith('staging-') && !art.expired) {
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: art.id,
+                });
+                core.info(`Artefato intermediario removido: ${art.name} (id=${art.id})`);
+              }
+            }

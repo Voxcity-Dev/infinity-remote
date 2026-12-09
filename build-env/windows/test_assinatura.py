@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assinatura  # noqa: E402
@@ -23,16 +25,16 @@ SAIDA_SIGNTOOL_OK = textwrap.dedent(
     Hash of file (sha256): 1234567890ABCDEF
 
     Signing Certificate Chain:
-        Issued to: SSL.com Root Certification Authority RSA
-        Issued to: SSL.com Code Signing Intermediate CA RSA R1
+        Issued to: Certum Trusted Network CA 2
+        Issued to: Certum Code Signing 2021 CA
         Issued to: Voxcity Tecnologia Ltda
         Expires:   Thu Mar 01 23:59:59 2028
 
     The signature is timestamped: Sun Dec 06 23:10:00 2026
     Timestamp Verified by:
-        Issued to: SSL.com Root Certification Authority RSA
-        Issued to: SSL.com Timestamping Issuing RSA CA R1
-        Issued to: SSL.com Timestamping Unit 2026 E1
+        Issued to: Certum Trusted Network CA 2
+        Issued to: Certum Timestamping 2021 CA
+        Issued to: Certum Timestamp 2026
 
     Successfully verified: infinity-remote-1.4.9-x86_64-prod.exe
 
@@ -43,14 +45,28 @@ SAIDA_SIGNTOOL_OK = textwrap.dedent(
 )
 
 
-def _criar_signtool_falso(pasta: Path, rc: int, saida: str) -> Path:
-    script = pasta / "signtool-fake.py"
-    script.write_text(
-        f"#!/usr/bin/env python3\nimport sys\nprint({saida!r})\nsys.exit({rc})\n",
+def _criar_signtool_falso(pasta: Path, rc: int, saida: str) -> tuple[Path, Path]:
+    """Cria um signtool falso executavel no Linux/macOS e no Windows (.cmd) registrando argv."""
+    registro_argv = pasta / "signtool-argv.json"
+    script_py = pasta / "signtool-fake.py"
+    script_py.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(registro_argv)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        f"print({saida!r})\n"
+        f"sys.exit({rc})\n",
         encoding="utf-8",
     )
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    return script
+    if os.name == "nt":
+        wrapper = pasta / "signtool-fake.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script_py}" %*\r\n',
+            encoding="utf-8",
+        )
+        return wrapper, registro_argv
+
+    script_py.chmod(script_py.stat().st_mode | stat.S_IEXEC)
+    return script_py, registro_argv
 
 
 class TestListarAlvos(unittest.TestCase):
@@ -112,6 +128,28 @@ class TestListarAlvos(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 assinatura.listar_alvos_internos(dist, modo="minimo")
 
+    def test_cli_listar_cria_pasta_pai_e_grava_saida_lista(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            dist = self._montar_dist(raiz)
+            saida = raiz / "subpasta" / "alvos.txt"
+            rc = assinatura.main(
+                [
+                    "listar",
+                    "--pasta",
+                    str(dist),
+                    "--modo",
+                    "completo",
+                    "--saida-lista",
+                    str(saida),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            linhas = [l for l in saida.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(linhas), 6)
+            self.assertTrue(any(l.endswith("rustdesk.exe") for l in linhas))
+            self.assertFalse(any("usbmmidd_v2" in l for l in linhas))
+
 
 class TestNomeArtefato(unittest.TestCase):
     def test_prod_assinado_remove_sufixo_unsigned(self) -> None:
@@ -141,27 +179,47 @@ class TestNomeArtefato(unittest.TestCase):
 
 
 class TestVerificarAssinatura(unittest.TestCase):
-    def test_verifica_com_sucesso_editor_e_timestamp(self) -> None:
+    def test_verifica_com_sucesso_editor_sha256_timestamp_e_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raiz = Path(tmp)
             exe = raiz / "infinity-remote-1.4.9-x86_64-prod.exe"
             exe.write_bytes(b"MZ-signed-payload")
-            fake = _criar_signtool_falso(raiz, rc=0, saida=SAIDA_SIGNTOOL_OK)
+            fake, argv_file = _criar_signtool_falso(raiz, rc=0, saida=SAIDA_SIGNTOOL_OK)
 
             res = assinatura.verificar_arquivo(
                 exe, signtool=str(fake), editor_esperado="Voxcity"
             )
             self.assertEqual(res["editor"], "Voxcity Tecnologia Ltda")
+            self.assertEqual(res["algoritmo_hash"], "sha256")
             self.assertIn("2026", str(res["timestamp"]))
-            self.assertIn("Timestamping", str(res["timestamper"]))
+            self.assertIn("Timestamp", str(res["timestamper"]))
             self.assertEqual(len(str(res["sha256"])), 64)
+            argv = json.loads(argv_file.read_text(encoding="utf-8"))
+            self.assertEqual(argv, ["verify", "/pa", "/tw", "/v", str(exe)])
+
+    def test_verifica_sem_timestamp_omite_flag_tw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            exe = raiz / "app.exe"
+            exe.write_bytes(b"MZ")
+            sem_ts = "\n".join(
+                l for l in SAIDA_SIGNTOOL_OK.splitlines() if "timestamp" not in l.lower()
+            )
+            fake, argv_file = _criar_signtool_falso(raiz, rc=0, saida=sem_ts)
+
+            res = assinatura.verificar_arquivo(
+                exe, signtool=str(fake), exigir_timestamp=False
+            )
+            self.assertEqual(res["algoritmo_hash"], "sha256")
+            argv = json.loads(argv_file.read_text(encoding="utf-8"))
+            self.assertEqual(argv, ["verify", "/pa", "/v", str(exe)])
 
     def test_falha_quando_signtool_retorna_aviso_rc_2_sem_timestamp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raiz = Path(tmp)
             exe = raiz / "app.exe"
             exe.write_bytes(b"MZ")
-            fake = _criar_signtool_falso(
+            fake, _ = _criar_signtool_falso(
                 raiz,
                 rc=2,
                 saida="SignTool Warning: Signing Cert chain valid, but file is not timestamped.",
@@ -175,12 +233,26 @@ class TestVerificarAssinatura(unittest.TestCase):
             raiz = Path(tmp)
             exe = raiz / "app.exe"
             exe.write_bytes(b"MZ")
-            fake = _criar_signtool_falso(raiz, rc=0, saida=SAIDA_SIGNTOOL_OK)
+            fake, _ = _criar_signtool_falso(raiz, rc=0, saida=SAIDA_SIGNTOOL_OK)
             with self.assertRaises(RuntimeError) as ctx:
                 assinatura.verificar_arquivo(
                     exe, signtool=str(fake), editor_esperado="Outra Empresa"
                 )
             self.assertIn("editor inesperado", str(ctx.exception))
+
+    def test_falha_quando_algoritmo_hash_nao_e_sha256(self) -> None:
+        saida_sha1 = SAIDA_SIGNTOOL_OK.replace(
+            "Hash of file (sha256):", "Hash of file (sha1):"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            exe = raiz / "app.exe"
+            exe.write_bytes(b"MZ")
+            fake, _ = _criar_signtool_falso(raiz, rc=0, saida=saida_sha1)
+            with self.assertRaises(RuntimeError) as ctx:
+                assinatura.verificar_arquivo(exe, signtool=str(fake))
+            self.assertIn("algoritmo de hash inesperado", str(ctx.exception))
+            self.assertIn("sha1", str(ctx.exception))
 
     def test_falha_quando_saida_nao_tem_timestamp_verificado(self) -> None:
         sem_ts = "\n".join(
@@ -190,10 +262,36 @@ class TestVerificarAssinatura(unittest.TestCase):
             raiz = Path(tmp)
             exe = raiz / "app.exe"
             exe.write_bytes(b"MZ")
-            fake = _criar_signtool_falso(raiz, rc=0, saida=sem_ts)
+            fake, _ = _criar_signtool_falso(raiz, rc=0, saida=sem_ts)
             with self.assertRaises(RuntimeError) as ctx:
                 assinatura.verificar_arquivo(exe, signtool=str(fake))
             self.assertIn("timestamp", str(ctx.exception))
+
+    def test_verificar_varios_recusa_lista_vazia_e_agrega_erros(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            fake, _ = _criar_signtool_falso(raiz, rc=0, saida=SAIDA_SIGNTOOL_OK)
+            with self.assertRaises(RuntimeError):
+                assinatura.verificar_varios([], signtool=str(fake))
+
+            vazio = raiz / "vazio.exe"
+            vazio.write_bytes(b"")
+            inexistente = raiz / "faltando.exe"
+            with self.assertRaises(RuntimeError) as ctx:
+                assinatura.verificar_varios([vazio, inexistente], signtool=str(fake))
+            self.assertIn("arquivo vazio", str(ctx.exception))
+            self.assertIn("arquivo nao encontrado", str(ctx.exception))
+
+    def test_encontrar_signtool_explicito_e_variavel_ambiente(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            binario = raiz / "signtool.exe"
+            binario.write_bytes(b"MZ")
+            self.assertEqual(assinatura.encontrar_signtool(str(binario)), str(binario))
+            with self.assertRaises(FileNotFoundError):
+                assinatura.encontrar_signtool(str(raiz / "nao-existe.exe"))
+            with mock.patch.dict(os.environ, {"SIGNTOOL_PATH": str(binario)}, clear=False):
+                self.assertEqual(assinatura.encontrar_signtool(), str(binario))
 
     def test_cli_retorna_1_para_prod_sem_assinatura(self) -> None:
         rc = assinatura.main(
@@ -211,15 +309,17 @@ class TestVerificarAssinatura(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    def test_cross_certificate_chain_nao_sobrescreve_editor(self) -> None:
+    def test_cross_certificate_chain_nao_sobrescreve_editor_nem_timestamper(self) -> None:
         saida_com_cross = (
             SAIDA_SIGNTOOL_OK
             + "\nCross Certificate Chain:\n    Issued to: Microsoft Code Verification Root\n"
         )
         meta = assinatura.extrair_metadados_signtool(saida_com_cross)
         self.assertEqual(meta["editor"], "Voxcity Tecnologia Ltda")
+        self.assertEqual(meta["timestamper"], "Certum Timestamp 2026")
+        self.assertEqual(meta["algoritmo_hash"], "sha256")
 
-    def test_preparar_pkcs11_usa_barras_normais(self) -> None:
+    def test_preparar_pkcs11_usa_barras_normais_e_falha_se_modulo_ausente(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raiz = Path(tmp)
             dll = raiz / "ssign_pkcs11.dll"
@@ -231,18 +331,40 @@ class TestVerificarAssinatura(unittest.TestCase):
             self.assertIn("library = ", texto)
             self.assertNotIn("\\", texto)
 
-    def test_conferir_saida_rejeita_unsigned_em_build_assinado(self) -> None:
+            with self.assertRaises(FileNotFoundError):
+                assinatura.preparar_pkcs11_cfg(raiz / "ausente.dll", cfg)
+
+    def test_conferir_saida_rejeita_unsigned_extras_ausentes_e_prod_sem_assinatura(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pasta = Path(tmp)
-            (pasta / "infinity-remote-1.4.9-x86_64-prod.exe").write_bytes(b"MZ")
-            (pasta / "infinity-remote-1.4.9-x86_64-prod.msi").write_bytes(b"MSI")
+            exe = pasta / "infinity-remote-1.4.9-x86_64-prod.exe"
+            msi = pasta / "infinity-remote-1.4.9-x86_64-prod.msi"
+            exe.write_bytes(b"MZ")
+            msi.write_bytes(b"MSI")
             arqs = assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
             self.assertEqual(len(arqs), 2)
 
-            (pasta / "infinity-remote-1.4.9-x86_64-prod-unsigned.exe").write_bytes(b"MZ")
-            with self.assertRaises(RuntimeError) as ctx:
+            with self.assertRaises(ValueError):
+                assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=False)
+
+            extra = pasta / "Package.msi"
+            extra.write_bytes(b"EXTRA")
+            with self.assertRaises(RuntimeError) as ctx_extra:
                 assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
-            self.assertIn("-unsigned", str(ctx.exception))
+            self.assertIn("inesperados", str(ctx_extra.exception))
+            extra.unlink()
+
+            unsigned = pasta / "infinity-remote-1.4.9-x86_64-prod-unsigned.exe"
+            unsigned.write_bytes(b"MZ")
+            with self.assertRaises(RuntimeError) as ctx_uns:
+                assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
+            self.assertIn("-unsigned", str(ctx_uns.exception))
+            unsigned.unlink()
+
+            msi.write_bytes(b"")
+            with self.assertRaises(RuntimeError) as ctx_vazio:
+                assinatura.conferir_saida(pasta, "1.4.9", "prod", assinado=True)
+            self.assertIn("ausente ou vazio", str(ctx_vazio.exception))
 
     def test_ordenacao_versao_windows_kit(self) -> None:
         self.assertGreater(

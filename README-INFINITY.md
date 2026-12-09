@@ -51,11 +51,14 @@ nomes `rustdesk` e ficaram fora depois do rename: não foram ajustados nem testa
 - O instalador Windows (`.exe`, `.msi` e os binários PE internos) é assinado no workflow
   `.github/workflows/infinity-windows-x64.yml` com certificado **Certum Standard OV Cloud
   (SimplySign)**, carimbo de tempo RFC 3161 (`http://time.certum.pl/`) e verificação
-  obrigatória `signtool verify /pa /tw /v` via `build-env/windows/assinatura.py`.
-  Os segredos (`CERTUM_EMAIL`, `CERTUM_OTP`) ficam isolados no GitHub Environment protegido
-  `windows-signing` (com aprovação do dono); `ambiente=prod` exige `assinar=true` e recusa
-  qualquer artefato `-unsigned`. Opcionalmente, a variável `SIGN_EXPECTED_PUBLISHER` no
-  mesmo Environment valida o nome exato do editor no certificado.
+  obrigatória `signtool verify /pa /tw /v` exigindo SHA-256 via `build-env/windows/assinatura.py`.
+  Os segredos (`CERTUM_EMAIL`, `CERTUM_OTP`) ficam isolados em dois jobs dedicados de
+  assinatura (`sign-internals-windows-x64` e `sign-installers-windows-x64`, sem `pip`/`cargo`/
+  `nuget`/`msbuild`) atrás do GitHub Environment protegido `windows-signing` (com aprovação
+  do dono); artefatos intermediários `staging-*` têm retenção de 1 dia e são removidos ao
+  fim do run; `ambiente=prod` exige `assinar=true` e recusa qualquer artefato `-unsigned` ou
+  extra. Opcionalmente, a variável `SIGN_EXPECTED_PUBLISHER` no mesmo Environment valida o
+  nome exato do editor no certificado.
 
 ## Ambientes de build
 

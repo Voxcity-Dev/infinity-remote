@@ -133,23 +133,30 @@ def encontrar_signtool(explicito: str | None = None) -> str:
 
 
 def extrair_metadados_signtool(saida: str) -> dict[str, object]:
-    """Extrai editor (signing cert) e confirmacao de timestamp RFC 3161 do `signtool verify /pa /tw /v`."""
+    """Extrai algoritmo de hash, editor e confirmacao de timestamp RFC 3161 do `signtool verify /pa /tw /v`."""
     linhas = saida.splitlines()
     em_cert_assinatura = False
     em_cert_timestamp = False
     issued_assinatura: list[str] = []
     issued_timestamp: list[str] = []
     linha_timestamp = ""
+    algoritmo_hash = ""
 
     for linha in linhas:
         limpa = linha.strip()
         baixa = limpa.lower()
+        if not algoritmo_hash:
+            match_hash = re.match(r"^hash of file \(([^)]+)\):", baixa)
+            if match_hash:
+                algoritmo_hash = match_hash.group(1).strip()
+                continue
         if baixa.startswith("signing certificate chain:"):
             em_cert_assinatura = True
             em_cert_timestamp = False
             continue
         if baixa.startswith("cross certificate chain:"):
             em_cert_assinatura = False
+            em_cert_timestamp = False
             continue
         if baixa.startswith("the signature is timestamped:"):
             linha_timestamp = limpa.split(":", 1)[1].strip()
@@ -174,6 +181,7 @@ def extrair_metadados_signtool(saida: str) -> dict[str, object]:
         # Na cadeia do signtool /v, o ultimo `Issued to:` da cadeia e o certificado folha (editor).
         "editor": issued_assinatura[-1] if issued_assinatura else "",
         "cadeia_editor": issued_assinatura,
+        "algoritmo_hash": algoritmo_hash,
         "timestamp": linha_timestamp,
         "timestamper": issued_timestamp[-1] if issued_timestamp else "",
     }
@@ -192,8 +200,9 @@ def verificar_arquivo(
     signtool: str,
     editor_esperado: str | None = None,
     exigir_timestamp: bool = True,
+    algoritmo_esperado: str = "sha256",
 ) -> dict[str, object]:
-    """Verifica Authenticode (`/pa`) + timestamp (`/tw`) de um unico arquivo."""
+    """Verifica Authenticode (`/pa`) + SHA-256 + timestamp (`/tw`) de um unico arquivo."""
     if not caminho.is_file():
         raise RuntimeError(f"arquivo nao encontrado: {caminho}")
     tamanho = caminho.stat().st_size
@@ -214,6 +223,7 @@ def verificar_arquivo(
 
     meta = extrair_metadados_signtool(saida)
     editor = str(meta["editor"])
+    algoritmo = str(meta["algoritmo_hash"])
     timestamp = str(meta["timestamp"])
     timestamper = str(meta["timestamper"])
 
@@ -221,6 +231,11 @@ def verificar_arquivo(
         raise RuntimeError(
             f"nao foi possivel identificar o editor (Signing Certificate Chain) em {caminho}:\n"
             f"{saida.strip()}"
+        )
+    if algoritmo_esperado and algoritmo.lower() != algoritmo_esperado.lower():
+        raise RuntimeError(
+            f"algoritmo de hash inesperado em {caminho}: "
+            f"obtido {algoritmo!r}, esperado {algoritmo_esperado!r}"
         )
     if exigir_timestamp and (not timestamp or not timestamper):
         raise RuntimeError(
@@ -236,6 +251,7 @@ def verificar_arquivo(
         "arquivo": str(caminho),
         "tamanho": tamanho,
         "sha256": _sha256_arquivo(caminho),
+        "algoritmo_hash": algoritmo,
         "editor": editor,
         "timestamp": timestamp,
         "timestamper": timestamper,
@@ -286,7 +302,7 @@ def preparar_pkcs11_cfg(modulo: Path, saida_cfg: Path) -> Path:
 
 
 def conferir_saida(pasta: Path, versao: str, ambiente: str, assinado: bool) -> list[Path]:
-    """Confere artefatos finais em SignOutput e garante ausencia de -unsigned quando assinado/prod."""
+    """Confere artefatos finais em SignOutput e bloqueia -unsigned ou qualquer arquivo extra."""
     if not pasta.is_dir():
         raise FileNotFoundError(f"pasta de saida nao encontrada: {pasta}")
     if ambiente == "prod" and not assinado:
@@ -296,18 +312,27 @@ def conferir_saida(pasta: Path, versao: str, ambiente: str, assinado: bool) -> l
         pasta / nome_artefato(versao, ambiente, "exe", assinado),
         pasta / nome_artefato(versao, ambiente, "msi", assinado),
     ]
+    nomes_esperados = {arq.name for arq in esperados}
     for arq in esperados:
         if not arq.is_file() or arq.stat().st_size <= 0:
             raise RuntimeError(f"artefato esperado ausente ou vazio: {arq}")
 
+    entradas = sorted(pasta.iterdir(), key=lambda p: p.name.lower())
     if assinado:
-        sobras_unsigned = sorted(
-            p.name for p in pasta.iterdir() if p.is_file() and "-unsigned" in p.name.lower()
-        )
+        sobras_unsigned = [
+            p.name for p in entradas if "-unsigned" in p.name.lower()
+        ]
         if sobras_unsigned:
             raise RuntimeError(
                 f"artefato -unsigned proibido em build assinado: {', '.join(sobras_unsigned)}"
             )
+
+    extras = [p.name for p in entradas if p.name not in nomes_esperados or not p.is_file()]
+    if extras:
+        raise RuntimeError(
+            f"arquivos inesperados em {pasta} (esperados apenas {', '.join(sorted(nomes_esperados))}): "
+            f"{', '.join(extras)}"
+        )
 
     return esperados
 
@@ -378,6 +403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             alvos = listar_alvos_internos(args.pasta, modo=args.modo)
             linhas = [str(p) for p in alvos]
             if args.saida_lista:
+                args.saida_lista.parent.mkdir(parents=True, exist_ok=True)
                 args.saida_lista.write_text("\n".join(linhas) + "\n", encoding="utf-8")
             for linha in linhas:
                 print(linha)
@@ -401,10 +427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             for item in resultados:
                 print(
-                    f"OK {item['arquivo']} | sha256={item['sha256']} | "
+                    f"OK {item['arquivo']} | alg={item['algoritmo_hash']} | sha256={item['sha256']} | "
                     f"editor={item['editor']} | ts={item['timestamp']} ({item['timestamper']})"
                 )
-            print(f"VERIFICADO: {len(resultados)} arquivo(s) com Authenticode /pa + timestamp RFC 3161.")
+            detalhe_ts = "sem timestamp (--sem-timestamp)" if args.sem_timestamp else "+ timestamp RFC 3161"
+            print(f"VERIFICADO: {len(resultados)} arquivo(s) com Authenticode /pa SHA-256 {detalhe_ts}.")
             return 0
     except Exception as exc:
         print(f"ERRO: {exc}", file=sys.stderr)
