@@ -25,7 +25,11 @@ use crate::{
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
-use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
+use crate::common::DEVICE_NAME;
+#[cfg(all(any(target_os = "android", target_os = "ios"), feature = "flutter"))]
+use crate::flutter::connection_manager::start_channel;
+#[cfg(all(target_os = "android", not(feature = "flutter")))]
+use crate::android_jni::start_channel;
 use cidr_utils::cidr::IpCidr;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;

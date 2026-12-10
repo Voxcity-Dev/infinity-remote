@@ -1,0 +1,95 @@
+# Infinity Remote: build das bibliotecas nativas Android (librustdesk.so + libc++_shared.so)
+# em modo JNI puro (src/android_jni.rs, sem flutter_rust_bridge), para embutir no infinity-app.
+# Servidor, chave pública e API vêm de build-env/<ambiente>.env (entrada "ambiente": homolog|prod).
+name: Infinity Android Lib (dispatch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ambiente:
+        description: "Ambiente embutido na biblioteca (build-env/<ambiente>.env)"
+        required: true
+        type: choice
+        options:
+          - homolog
+          - prod
+      abis:
+        description: "ABIs separadas por espaço (padrão: arm64-v8a armeabi-v7a x86_64)"
+        required: false
+        default: "arm64-v8a armeabi-v7a x86_64"
+        type: string
+
+run-name: "Infinity Android Lib (${{ inputs.ambiente }})"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-lib:
+    name: Android librustdesk.so (${{ matrix.abi }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        abi:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+    steps:
+      - name: Check ABI filter
+        id: filter
+        env:
+          ABIS: ${{ inputs.abis }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          if [[ " $ABIS " == *" $ABI "* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Maximize build space
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null
+          sudo mkdir -p /mnt/ir-android-cache /mnt/ir-android-cache/vcpkg-installed
+          sudo chown -R "$(id -u):$(id -g)" /mnt/ir-android-cache
+          df -h / /mnt
+
+      - name: Checkout source code
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Check build-env/<ambiente>.env
+        if: steps.filter.outputs.run == 'true'
+        env:
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          set -euo pipefail
+          . build-env/carregar-env.sh "$AMBIENTE"
+
+      - name: Build image (build-env/docker/Dockerfile.android)
+        if: steps.filter.outputs.run == 'true'
+        run: docker build -t infinity-remote-build:android -f build-env/docker/Dockerfile.android build-env/docker
+
+      - name: Build librustdesk.so (${{ matrix.abi }})
+        if: steps.filter.outputs.run == 'true'
+        env:
+          AMBIENTE: ${{ inputs.ambiente }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          C=/mnt/ir-android-cache
+          docker run --rm -u "$(id -u):$(id -g)" -e CARGO_BUILD_JOBS=4 -e VCPKG_MAX_CONCURRENCY=4 \
+            -v "$PWD":/workspace -v "$C":/cache -v "$C/vcpkg-installed":/opt/vcpkg/installed \
+            infinity-remote-build:android bash build-env/docker/build-android.sh "$AMBIENTE" "$ABI"
+
+      - name: Upload Android .so (${{ matrix.abi }})
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: infinity-remote-android-${{ matrix.abi }}-${{ inputs.ambiente }}
+          path: dist-android/${{ matrix.abi }}/*.so

@@ -83,12 +83,22 @@ fn notify_android_needs_deploy() {
     if NOTIFIED_NEEDS_DEPLOY.load(Ordering::SeqCst) {
         return;
     }
-    let event = serde_json::json!({ "name": "android_needs_deploy" }).to_string();
-    if matches!(
-        crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event),
-        Some(true)
-    ) {
-        NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+    #[cfg(feature = "flutter")]
+    {
+        let event = serde_json::json!({ "name": "android_needs_deploy" }).to_string();
+        if matches!(
+            crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event),
+            Some(true)
+        ) {
+            NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+        }
+    }
+    #[cfg(not(feature = "flutter"))]
+    {
+        if scrap::android::call_main_service_set_by_name("android_needs_deploy", None, None).is_ok()
+        {
+            NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+        }
     }
 }
 

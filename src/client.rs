@@ -1032,7 +1032,7 @@ impl Client {
         Some(rx_started)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", feature = "flutter"))]
     fn try_start_clipboard(_p: Option<()>) -> Option<UnboundedReceiver<()>> {
         let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
         if clipboard_lock.running {

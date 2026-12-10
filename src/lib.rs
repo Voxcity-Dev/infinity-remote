@@ -29,12 +29,14 @@ pub mod ipc;
 pub mod ui;
 mod version;
 pub use version::*;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(feature = "flutter")]
 mod bridge_generated;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(feature = "flutter")]
 pub mod flutter;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(feature = "flutter")]
 pub mod flutter_ffi;
+#[cfg(all(target_os = "android", not(feature = "flutter")))]
+pub mod android_jni;
 use common::*;
 mod auth_2fa;
 #[cfg(not(target_os = "ios"))]

@@ -1426,7 +1426,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 },
                             ));
                             // To make sure current text clipboard data is updated.
-                            #[cfg(not(target_os = "ios"))]
+                            #[cfg(any(
+                                all(feature = "flutter", not(target_os = "ios")),
+                                all(
+                                    not(feature = "flutter"),
+                                    not(any(target_os = "android", target_os = "ios"))
+                                )
+                            ))]
                             if let Some(mut rx) = rx {
                                 timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
                             }

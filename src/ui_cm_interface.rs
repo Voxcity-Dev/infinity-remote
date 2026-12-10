@@ -382,6 +382,15 @@ pub fn close(id: i32) {
 }
 
 #[inline]
+#[cfg(not(any(target_os = "ios")))]
+pub fn close_all() {
+    let ids: Vec<i32> = CLIENTS.read().unwrap().keys().copied().collect();
+    for id in ids {
+        close(id);
+    }
+}
+
+#[inline]
 pub fn remove(id: i32) {
     CLIENTS.write().unwrap().remove(&id);
 }

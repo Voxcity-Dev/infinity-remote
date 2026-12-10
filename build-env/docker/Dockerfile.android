@@ -1,0 +1,62 @@
+# Infinity Remote - imagem de build Android (JNI puro, sem Flutter) reprodutível.
+# Compila liblibrustdesk.so (renomeada para librustdesk.so) para arm64-v8a, armeabi-v7a e x86_64.
+# Versões espelham .github/workflows/flutter-build.yml da tag 1.4.9.
+#
+# Build da imagem:
+#   docker build -t infinity-remote-build:android -f build-env/docker/Dockerfile.android build-env/docker
+# Uso: ver build-env/docker/build-android.sh
+FROM ubuntu:22.04
+
+ARG RUST_VERSION=1.75
+ARG CARGO_NDK_VERSION=3.1.2
+ARG NDK_VERSION=r28c
+ARG VCPKG_COMMIT_ID=120deac3062162151622ca4860575a33844ba10b
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+RUN apt-get update -y && apt-get install -y --no-install-recommends \
+      build-essential clang cmake curl gcc git g++ ca-certificates \
+      libclang-dev llvm-dev nasm ninja-build pkg-config python3 \
+      unzip zip wget xz-utils libssl-dev \
+      autoconf automake libtool bison flex gperf file \
+    && rm -rf /var/lib/apt/lists/*
+
+# Android NDK (oficial Google)
+ENV ANDROID_NDK_HOME=/opt/android-ndk \
+    ANDROID_NDK_ROOT=/opt/android-ndk \
+    ANDROID_NDK=/opt/android-ndk
+RUN wget -q "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -O /tmp/ndk.zip \
+    && unzip -q /tmp/ndk.zip -d /opt \
+    && mv "/opt/android-ndk-${NDK_VERSION}" /opt/android-ndk \
+    && rm /tmp/ndk.zip \
+    && chmod -R a+rX /opt/android-ndk
+
+# Rust + targets Android + cargo-ndk
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH
+RUN export CARGO_BUILD_JOBS=3 \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+      --default-toolchain ${RUST_VERSION} \
+    && rustup target add \
+      aarch64-linux-android \
+      armv7-linux-androideabi \
+      x86_64-linux-android \
+    && cargo install cargo-ndk --version ${CARGO_NDK_VERSION} --locked \
+    && rm -rf /opt/cargo/registry /opt/cargo/git \
+    && chmod -R a+rwX /opt/rustup /opt/cargo
+
+# vcpkg no commit do workflow
+RUN git clone https://github.com/microsoft/vcpkg /opt/vcpkg \
+    && cd /opt/vcpkg && git checkout ${VCPKG_COMMIT_ID} \
+    && ./bootstrap-vcpkg.sh -disableMetrics \
+    && chmod -R a+rwX /opt/vcpkg
+
+ENV VCPKG_ROOT=/opt/vcpkg \
+    VCPKG_DISABLE_METRICS=1 \
+    VCPKG_DEFAULT_BINARY_CACHE=/cache/vcpkg-bincache \
+    VCPKG_DOWNLOADS=/cache/vcpkg-downloads \
+    HOME=/cache/home
+
+WORKDIR /workspace
