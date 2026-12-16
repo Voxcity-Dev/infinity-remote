@@ -1196,14 +1196,16 @@ mod fila_gravacao;
 mod gravacao {
     use super::fila_gravacao as fila;
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     const SUFIXO_PARCIAL: &str = ".parcial.mp4";
     const ESPERA_FECHAR: Duration = Duration::from_secs(120);
     const TEMPO_LIMITE_UPLOAD: Duration = Duration::from_secs(60 * 60);
-    /// A sessão do core começa antes da 1ª imagem; folga para o relógio dos dois lados.
+    /// Distância máxima, para trás e para a frente, entre o início da conexão aqui (nome da
+    /// pasta) e o da sessão no core. Os dois nascem no mesmo login, com segundos de diferença,
+    /// mesmo quando o ⏺ é ligado horas depois: a folga é só para o relógio dos dois lados.
     const FOLGA_DO_INICIO_SEG: i64 = 120;
 
     /// Como a empresa grava as sessões (#51387).
@@ -1313,7 +1315,8 @@ mod gravacao {
     }
 
     /// A sessão do Infinity desta gravação: a do técnico com este computador iniciada mais
-    /// perto do início da gravação (e não antes de início − folga). A lista vem de `/api/sessoes/recentes`.
+    /// perto do início da conexão, a no máximo `FOLGA_DO_INICIO_SEG` dele. Fora disso é outra
+    /// sessão (a desta já tem gravação e saiu da lista, ou ainda não chegou ao core): None.
     pub fn escolher_sessao(lista: &str, rustdesk_id: &str, inicio: i64) -> Option<String> {
         let v: Value = serde_json::from_str(lista).ok()?;
         let mut melhor: Option<(i64, String)> = None;
@@ -1331,12 +1334,12 @@ mod gravacao {
             else {
                 continue;
             };
-            if quando < inicio - FOLGA_DO_INICIO_SEG {
-                continue;
-            }
             // A mais próxima do início desta gravação: numa reconexão ou com outra aba ao
             // mesmo computador, a mais recente seria a de outra conexão.
             let distancia = (quando - inicio).abs();
+            if distancia > FOLGA_DO_INICIO_SEG {
+                continue;
+            }
             if melhor.as_ref().map_or(true, |(d, _)| distancia < *d) {
                 melhor = Some((distancia, id.to_owned()));
             }
@@ -1501,19 +1504,31 @@ mod gravacao {
         hbb_common::chrono::Utc::now().timestamp()
     }
 
+    #[cfg(not(test))]
     fn caminho_da_fila() -> PathBuf {
         Config::path(NOME_DA_FILA)
     }
 
-    fn ler_fila() -> Vec<fila::Pendente> {
+    /// Nos testes, fora da config de quem roda (a fila de verdade pode estar lá).
+    #[cfg(test)]
+    fn caminho_da_fila() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("infinity-fila-teste-{}", std::process::id()))
+            .join(NOME_DA_FILA)
+    }
+
+    pub(super) fn ler_fila() -> Vec<fila::Pendente> {
         match std::fs::read_to_string(caminho_da_fila()) {
             Ok(t) => fila::ler(&t),
             Err(_) => Vec::new(),
         }
     }
 
-    /// Lê, altera e grava a fila (arquivo temporário + rename: nunca meio escrito).
-    fn alterar_fila<R>(f: impl FnOnce(&mut Vec<fila::Pendente>) -> R) -> R {
+    /// Lê, altera e grava a fila (arquivo temporário + rename: nunca meio escrito). Erro: a
+    /// mudança não chegou ao disco.
+    pub(super) fn alterar_fila<R>(
+        f: impl FnOnce(&mut Vec<fila::Pendente>) -> R,
+    ) -> ResultType<R> {
         let _trava = TRAVA_DA_FILA.lock().unwrap_or_else(|e| e.into_inner());
         let mut lista = ler_fila();
         let r = f(&mut lista);
@@ -1522,16 +1537,21 @@ mod gravacao {
         if let Some(dir) = caminho.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        let gravou = std::fs::write(&temporario, fila::escrever(&lista))
-            .and_then(|_| std::fs::rename(&temporario, &caminho));
-        if let Err(e) = gravou {
-            log::warn!("Infinity: fila de gravações não gravou: {:?}", e.kind());
+        let gravar = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&temporario)?;
+            f.write_all(fila::escrever(&lista).as_bytes())?;
+            f.sync_all()?; // o PC pode desligar logo depois
+            drop(f);
+            std::fs::rename(&temporario, &caminho)
+        };
+        match gravar() {
+            Ok(()) => Ok(r),
+            Err(e) => bail!("a fila de gravações não gravou: {:?}", e.kind()),
         }
-        r
     }
 
     /// Espera os gravadores fecharem e põe o maior MP4 da pasta na fila.
-    fn enfileirar_gravacao(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
+    pub(super) fn enfileirar_gravacao(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
         let dir = Path::new(pasta);
         // 1. Espera os gravadores fecharem (o `.parcial.mp4` vira `.mp4` no Drop).
         let t0 = Instant::now();
@@ -1573,8 +1593,7 @@ mod gravacao {
             proxima_em: 0,
             criado_em: agora(),
         };
-        alterar_fila(|l| fila::adicionar(l, novo));
-        Ok(())
+        alterar_fila(|l| fila::adicionar(l, novo))
     }
 
     /// Roda a fila numa thread própria, se ainda não estiver rodando neste processo. A thread
@@ -1601,7 +1620,7 @@ mod gravacao {
         });
     }
 
-    enum Passo {
+    pub(super) enum Passo {
         /// Sai da fila; `apagar`: o arquivo local também (o core já tem a gravação).
         Sair { apagar: bool },
         /// Fica na fila com estes dados (sessão achada, tentativas, próxima vez).
@@ -1624,7 +1643,7 @@ mod gravacao {
                 }
                 std::fs::remove_dir(&p.pasta).ok(); // só se estiver vazia
             }
-            alterar_fila(|l| {
+            let gravou = alterar_fila(|l| {
                 let i = l.iter().position(|x| x.arquivo == p.arquivo);
                 match (i, passo) {
                     (Some(i), Passo::Sair { .. }) => {
@@ -1634,11 +1653,25 @@ mod gravacao {
                     (None, _) => {}
                 }
             });
+            if let Err(e) = gravou {
+                log::warn!("Infinity: {}", e);
+            }
         }
     }
 
-    /// Uma tentativa de envio de um pendente: nada aqui apaga arquivo nem mexe na fila.
-    fn tentar_envio(mut p: fila::Pendente) -> Passo {
+    fn adiar(mut p: fila::Pendente, motivo: &str) -> Passo {
+        fila::adiar(&mut p, agora());
+        log::info!(
+            "Infinity: gravação não enviada agora ({}); tentativa {}, de novo em {} s",
+            motivo,
+            p.tentativas,
+            fila::espera_apos(p.tentativas)
+        );
+        Passo::Ficar(p)
+    }
+
+    /// Uma tentativa de envio de um pendente: nada aqui apaga arquivo nem tira da fila.
+    fn tentar_envio(p: fila::Pendente) -> Passo {
         let tamanho = match std::fs::metadata(&p.arquivo) {
             Ok(m) => m.len(),
             Err(_) => {
@@ -1650,16 +1683,6 @@ mod gravacao {
             log::warn!("Infinity: gravação na fila há mais de 8 dias; sai da fila e o arquivo fica na pasta");
             return Passo::Sair { apagar: false };
         }
-        let adiar = |mut p: fila::Pendente, motivo: &str| {
-            fila::adiar(&mut p, agora());
-            log::info!(
-                "Infinity: gravação não enviada agora ({}); tentativa {}, de novo em {} s",
-                motivo,
-                p.tentativas,
-                fila::espera_apos(p.tentativas)
-            );
-            Passo::Ficar(p)
-        };
         let Some(token) = token_do_tecnico() else {
             return adiar(p, "técnico sem login no Infinity");
         };
@@ -1668,48 +1691,71 @@ mod gravacao {
             return adiar(p, "sem API do Infinity");
         }
         let autorizacao = ("Authorization".to_owned(), format!("Bearer {}", token));
+        let arquivo = p.arquivo.clone();
+        enviar_pendente(
+            p,
+            tamanho,
+            |p| buscar_sessao(&base, &autorizacao, &p.rustdesk_id, p.inicio),
+            |sessao| postar_gravacao(&base, &autorizacao, sessao, &arquivo, tamanho),
+        )
+    }
 
-        // A sessão do Infinity (a auditoria do computador pode chegar um pouco depois).
-        if p.sessao.is_none() {
-            match buscar_sessao(&base, &autorizacao, &p.rustdesk_id, p.inicio) {
-                Some(s) => p.sessao = Some(s),
-                None => return adiar(p, "sessão do Infinity ainda não encontrada"),
-            }
-        }
-        let Some(sessao) = p.sessao.clone() else {
-            return adiar(p, "sem sessão");
-        };
-
-        // Sobe em fluxo, sem carregar o arquivo na memória.
+    /// Sobe o arquivo em fluxo, sem carregá-lo na memória.
+    fn postar_gravacao(
+        base: &str,
+        autorizacao: &(String, String),
+        sessao: &str,
+        arquivo: &str,
+        tamanho: u64,
+    ) -> ResultType<Resposta> {
         let fronteira = format!(
             "infinity-{}",
             &sha256_hex(&format!("{}{}{:?}", sessao, tamanho, Instant::now()))[..32]
         );
         let (antes, depois) = moldura_multipart(&fronteira);
         let total = antes.len() as u64 + tamanho + depois.len() as u64;
-        let arquivo = p.arquivo.clone();
         let corpo = || -> ResultType<Option<reqwest::blocking::Body>> {
-            let f = std::fs::File::open(&arquivo)?;
+            let f = std::fs::File::open(arquivo)?;
             let leitor = std::io::Cursor::new(antes.clone().into_bytes())
                 .chain(f.take(tamanho))
                 .chain(std::io::Cursor::new(depois.clone().into_bytes()));
             Ok(Some(reqwest::blocking::Body::sized(leitor, total)))
         };
         let cabecalhos = [
-            autorizacao,
+            autorizacao.clone(),
             (
                 "Content-Type".to_owned(),
                 format!("multipart/form-data; boundary={}", fronteira),
             ),
         ];
         let url = format!("{}/api/sessoes/{}/gravacao", base, sessao);
-        let r = match requisicao_estrita_bloqueante(
-            "post",
-            &url,
-            &cabecalhos,
-            &corpo,
-            TEMPO_LIMITE_UPLOAD,
-        ) {
+        requisicao_estrita_bloqueante("post", &url, &cabecalhos, &corpo, TEMPO_LIMITE_UPLOAD)
+    }
+
+    /// O envio de um pendente: acha a sessão, guarda-a na fila e só então sobe o arquivo.
+    /// `buscar` e `postar` são a rede (os testes põem as deles).
+    pub(super) fn enviar_pendente(
+        mut p: fila::Pendente,
+        tamanho: u64,
+        buscar: impl FnOnce(&fila::Pendente) -> Option<String>,
+        postar: impl FnOnce(&str) -> ResultType<Resposta>,
+    ) -> Passo {
+        // A sessão do Infinity (a auditoria do computador pode chegar um pouco depois).
+        if p.sessao.is_none() {
+            match buscar(&p) {
+                Some(s) => p.sessao = Some(s),
+                None => return adiar(p, "sessão do Infinity ainda não encontrada"),
+            }
+            // Antes do POST: se o programa fechar com a gravação já no core, o reenvio vai à
+            // mesma sessão e recebe o 409 dela. Procurar de novo acharia outra.
+            if let Err(e) = guardar_sessao(&p) {
+                return adiar(p, &format!("sessão não guardada: {}", e));
+            }
+        }
+        let Some(sessao) = p.sessao.clone() else {
+            return adiar(p, "sem sessão");
+        };
+        let r = match postar(&sessao) {
             Ok(r) => r,
             Err(_) => return adiar(p, "falha de rede"),
         };
@@ -1736,6 +1782,20 @@ mod gravacao {
             }
             fila::Desfecho::TentarDepois => adiar(p, &format!("status {}", r.status)),
         }
+    }
+
+    fn guardar_sessao(p: &fila::Pendente) -> ResultType<()> {
+        let guardou = alterar_fila(|l| match l.iter_mut().find(|x| x.arquivo == p.arquivo) {
+            Some(x) => {
+                x.sessao = p.sessao.clone();
+                true
+            }
+            None => false,
+        })?;
+        if !guardou {
+            bail!("a gravação não está na fila");
+        }
+        Ok(())
     }
 
     /// A sessão desta gravação entre as do técnico que ainda aceitam gravação (7 dias). Core
@@ -1841,6 +1901,140 @@ mod test {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    const SESSAO_1: &str = "11111111-1111-4111-8111-111111111111";
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    const SESSAO_2: &str = "22222222-2222-4222-8222-222222222222";
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn lista_com_uma_sessao(id: &str, iniciada_em: i64) -> String {
+        format!(
+            r#"[{{"id":"{}","rustdesk_id":"900000001","iniciada_em":"{}"}}]"#,
+            id,
+            hbb_common::chrono::DateTime::from_timestamp(iniciada_em, 0)
+                .unwrap()
+                .to_rfc3339()
+        )
+    }
+
+    /// Pasta de vídeos de uma conexão, com os arquivos pedidos (nome, bytes).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn pasta_de_teste(teste: &str, inicio: i64, arquivos: &[(&str, usize)]) -> std::path::PathBuf {
+        let pasta = std::env::temp_dir()
+            .join(format!("infinity-videos-teste-{}-{}", std::process::id(), teste))
+            .join(format!("900000001-{}", inicio));
+        std::fs::create_dir_all(&pasta).unwrap();
+        for (nome, bytes) in arquivos {
+            std::fs::write(pasta.join(nome), vec![0u8; *bytes]).unwrap();
+        }
+        pasta
+    }
+
+    /// A gravação de S1 chega ao core e o programa fecha antes de tirá-la da fila. Ao reabrir,
+    /// a lista do core só tem S2: o reenvio tem de ir a S1 (que responde 409), nunca a S2.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_ja_enviada_nao_sobe_em_outra_sessao() {
+        let arquivo = "/v/Infinity/900000001-1795600000/ja-enviada.mp4".to_owned();
+        let na_fila = || {
+            ler_fila()
+                .into_iter()
+                .find(|p| p.arquivo == arquivo)
+                .unwrap()
+        };
+        let novo = fila_gravacao::Pendente {
+            pasta: "/v/Infinity/900000001-1795600000".to_owned(),
+            arquivo: arquivo.clone(),
+            rustdesk_id: "900000001".to_owned(),
+            inicio: 1_795_600_000,
+            sessao: None,
+            tentativas: 0,
+            // a thread da fila de outro teste não mexe neste
+            proxima_em: i64::MAX,
+            criado_em: 1_795_600_000,
+        };
+        alterar_fila(|l| fila_gravacao::adicionar(l, novo)).unwrap();
+
+        let resposta = |status: u16, corpo: &str| Resposta {
+            status,
+            corpo: corpo.to_owned(),
+            cabecalhos: Vec::new(),
+        };
+        let mut no_disco_no_post = None;
+        let _o_programa_fecha_aqui = enviar_pendente(
+            na_fila(),
+            10,
+            |_| Some(SESSAO_1.to_owned()),
+            |_| {
+                no_disco_no_post = na_fila().sessao;
+                Ok(resposta(201, "{}"))
+            },
+        );
+
+        let mut subiu_em = String::new();
+        let passo = enviar_pendente(
+            na_fila(),
+            10,
+            |_| Some(SESSAO_2.to_owned()),
+            |sessao| {
+                subiu_em = sessao.to_owned();
+                Ok(resposta(409, r#"{"codigo":"ja-enviada","bytes":10}"#))
+            },
+        );
+        assert_eq!(subiu_em, SESSAO_1);
+        assert_eq!(no_disco_no_post.as_deref(), Some(SESSAO_1));
+        assert!(matches!(passo, Passo::Sair { apagar: true }));
+    }
+
+    /// Sem conseguir guardar a sessão na fila (aqui, o pendente não está nela), não sobe nada.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_nao_sobe_sem_a_sessao_guardada() {
+        let p = fila_gravacao::Pendente {
+            pasta: "/v/Infinity/900000001-1795600000".to_owned(),
+            arquivo: "/v/Infinity/900000001-1795600000/fora-da-fila.mp4".to_owned(),
+            rustdesk_id: "900000001".to_owned(),
+            inicio: 1_795_600_000,
+            sessao: None,
+            tentativas: 0,
+            proxima_em: 0,
+            criado_em: 1_795_600_000,
+        };
+        let mut subiu = false;
+        let passo = enviar_pendente(
+            p,
+            10,
+            |_| Some(SESSAO_1.to_owned()),
+            |_| {
+                subiu = true;
+                bail!("rede")
+            },
+        );
+        assert!(!subiu);
+        assert!(matches!(passo, Passo::Ficar(_)));
+    }
+
+    /// Modo "O técnico decide": o ⏺ 3 h depois de conectar. O início que vai à fila é o da
+    /// conexão (nome da pasta), não o do arquivo, então a sessão longa continua achada.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_ligada_no_meio_acha_a_sessao_longa() {
+        let conexao = 1_795_600_000;
+        let pasta = pasta_de_teste("no-meio", conexao, &[("ligada-3h-depois.mp4", 10)]);
+        let pasta = pasta.to_string_lossy().to_string();
+        enfileirar_gravacao("900000001", &pasta).unwrap();
+        let p = ler_fila().into_iter().find(|p| p.pasta == pasta).unwrap();
+        assert_eq!(p.inicio, conexao);
+
+        let longa = lista_com_uma_sessao(SESSAO_1, conexao - 5);
+        let outra = lista_com_uma_sessao(SESSAO_2, conexao + 3 * 3600);
+        let lista = format!("{},{}", &longa[..longa.len() - 1], &outra[1..]);
+        assert_eq!(
+            escolher_sessao(&lista, &p.rustdesk_id, p.inicio).as_deref(),
+            Some(SESSAO_1)
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn gravacao_config_sessao_e_multipart() {
         assert_eq!(
@@ -1905,6 +2099,22 @@ mod test {
         );
         assert_eq!(escolher_sessao(&lista, "900000009", inicio), None);
         assert_eq!(escolher_sessao("{}", "900000001", inicio), None);
+
+        // Sem teto para a frente, a gravação de uma sessão já enviada (fora da lista) ia para a
+        // próxima do mesmo computador. Nos dois sentidos, só vale a até 2 min da conexão.
+        let uma = |distancia: i64| {
+            let lista = lista_com_uma_sessao(SESSAO_2, inicio + distancia);
+            escolher_sessao(&lista, "900000001", inicio)
+        };
+        for longe in [-3600, -121, 121, 300, 3600, 5 * 24 * 3600] {
+            assert_eq!(uma(longe), None, "sessão a {} s da gravação", longe);
+        }
+        for perto in [-120, -5, 0, 5, 120] {
+            assert_eq!(uma(perto).as_deref(), Some(SESSAO_2), "a {} s", perto);
+        }
+        // pasta sem o início no nome (inicio = 0)
+        let lista = lista_com_uma_sessao(SESSAO_2, inicio);
+        assert_eq!(escolher_sessao(&lista, "900000001", 0), None);
 
         let (a, d) = moldura_multipart("xyz");
         assert!(a.starts_with("--xyz\r\n"));

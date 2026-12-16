@@ -25,9 +25,9 @@ pub struct Pendente {
     /// O arquivo que sobe (o maior MP4 da pasta).
     pub arquivo: String,
     pub rustdesk_id: String,
-    /// Início da gravação (segundos), para achar a sessão do Infinity.
+    /// Início da conexão (segundos, do nome da pasta), para achar a sessão do Infinity.
     pub inicio: i64,
-    /// A sessão do Infinity, quando já achada.
+    /// A sessão do Infinity, quando já achada. Vai ao disco antes do envio.
     #[serde(default)]
     pub sessao: Option<String>,
     #[serde(default)]
