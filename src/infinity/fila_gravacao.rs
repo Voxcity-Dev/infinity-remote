@@ -22,7 +22,7 @@ const ESPERAS_SEG: [i64; 6] = [60, 5 * 60, 15 * 60, 60 * 60, 3 * 60 * 60, 6 * 60
 pub struct Pendente {
     /// Pasta da conexão (`<vídeos>/Infinity/<id>-<início>`).
     pub pasta: String,
-    /// O arquivo que sobe (o maior MP4 da pasta).
+    /// O arquivo que sobe (o maior MP4 da pasta). Igual a `pasta`: ainda não escolhido.
     pub arquivo: String,
     pub rustdesk_id: String,
     /// Início da conexão (segundos, do nome da pasta), para achar a sessão do Infinity.
@@ -36,6 +36,12 @@ pub struct Pendente {
     #[serde(default)]
     pub proxima_em: i64,
     pub criado_em: i64,
+}
+
+impl Pendente {
+    pub fn so_a_pasta(&self) -> bool {
+        self.arquivo == self.pasta
+    }
 }
 
 /// O que fazer com a resposta do `POST /api/sessoes/:id/gravacao`.
@@ -106,6 +112,19 @@ pub fn escrever(fila: &[Pendente]) -> String {
 pub fn adicionar(fila: &mut Vec<Pendente>, novo: Pendente) {
     if !fila.iter().any(|p| p.arquivo == novo.arquivo) {
         fila.push(novo);
+    }
+}
+
+/// A pasta registrada ao fim da conexão dá lugar ao arquivo escolhido nela, ou sai (`None`:
+/// não havia MP4 pronto). O prazo da fila continua contando do registro.
+pub fn trocar_pasta(fila: &mut Vec<Pendente>, pasta: &str, escolhido: Option<Pendente>) {
+    let registrada = fila.iter().position(|p| p.so_a_pasta() && p.pasta == pasta);
+    let registrada = registrada.map(|i| fila.remove(i));
+    if let Some(mut novo) = escolhido {
+        if let Some(r) = registrada {
+            novo.criado_em = r.criado_em;
+        }
+        adicionar(fila, novo);
     }
 }
 

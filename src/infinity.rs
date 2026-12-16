@@ -1472,8 +1472,12 @@ mod gravacao {
     }
 
     /// Fim da conexão: põe a gravação desta pasta na fila e acorda o envio, numa thread
-    /// própria (a do io_loop acaba).
+    /// própria (a do io_loop acaba). A pasta entra na fila já aqui, antes da thread: o técnico
+    /// pode fechar o programa antes de ela escolher o arquivo.
     pub fn enviar_gravacao_ao_fim(rustdesk_id: String, pasta: String) {
+        if let Err(e) = registrar_pasta(&rustdesk_id, &pasta) {
+            log::warn!("Infinity: a pasta da gravação não entrou na fila: {}", e);
+        }
         std::thread::spawn(move || {
             if let Err(e) = enfileirar_gravacao(&rustdesk_id, &pasta) {
                 log::warn!("Infinity: gravação não entrou na fila de envio: {}", e);
@@ -1550,6 +1554,32 @@ mod gravacao {
         }
     }
 
+    fn pendente_novo(rustdesk_id: &str, pasta: &str, arquivo: String) -> fila::Pendente {
+        fila::Pendente {
+            pasta: pasta.to_owned(),
+            arquivo,
+            rustdesk_id: rustdesk_id.to_owned(),
+            inicio: inicio_da_pasta(pasta).unwrap_or(0),
+            sessao: None,
+            tentativas: 0,
+            proxima_em: 0,
+            criado_em: agora(),
+        }
+    }
+
+    /// Põe a pasta na fila, ainda sem o arquivo escolhido. A vez dela só chega depois do prazo
+    /// de `enfileirar_gravacao`, que troca a pasta pelo arquivo; se o programa fechou antes, a
+    /// fila faz essa troca quando ele abrir.
+    fn registrar_pasta(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
+        let (prontos, abertos) = arquivos(Path::new(pasta));
+        if prontos.is_empty() && abertos == 0 {
+            return Ok(());
+        }
+        let mut novo = pendente_novo(rustdesk_id, pasta, pasta.to_owned());
+        novo.proxima_em = novo.criado_em + ESPERA_FECHAR.as_secs() as i64 + 10;
+        alterar_fila(|l| fila::adicionar(l, novo))
+    }
+
     /// Espera os gravadores fecharem e põe o maior MP4 da pasta na fila.
     pub(super) fn enfileirar_gravacao(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
         let dir = Path::new(pasta);
@@ -1562,11 +1592,17 @@ mod gravacao {
                 break;
             }
         }
+        escolher_arquivo(rustdesk_id, pasta)
+    }
+
+    /// Põe na fila o maior MP4 da pasta, no lugar dela.
+    pub(super) fn escolher_arquivo(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
+        let dir = Path::new(pasta);
         let (mut prontos, abertos) = arquivos(dir);
         if prontos.is_empty() {
             std::fs::remove_dir(dir).ok(); // só se estiver vazia
             log::info!("Infinity: sessão sem gravação em MP4 para enviar");
-            return Ok(());
+            return alterar_fila(|l| fila::trocar_pasta(l, pasta, None));
         }
         // 2. Uma gravação por sessão no core: vai a maior (troca de resolução ou de tela
         //    abre arquivo novo); as outras ficam na pasta.
@@ -1583,17 +1619,8 @@ mod gravacao {
             "Infinity: gravação da conexão pronta ({} bytes); na fila de envio",
             tamanho
         );
-        let novo = fila::Pendente {
-            pasta: pasta.to_owned(),
-            arquivo: arquivo.to_string_lossy().to_string(),
-            rustdesk_id: rustdesk_id.to_owned(),
-            inicio: inicio_da_pasta(pasta).unwrap_or(0),
-            sessao: None,
-            tentativas: 0,
-            proxima_em: 0,
-            criado_em: agora(),
-        };
-        alterar_fila(|l| fila::adicionar(l, novo))
+        let novo = pendente_novo(rustdesk_id, pasta, arquivo.to_string_lossy().to_string());
+        alterar_fila(|l| fila::trocar_pasta(l, pasta, Some(novo)))
     }
 
     /// Roda a fila numa thread própria, se ainda não estiver rodando neste processo. A thread
@@ -1633,6 +1660,13 @@ mod gravacao {
             return;
         }
         for p in lista.into_iter().filter(|p| fila::na_hora(p, agora())) {
+            if p.so_a_pasta() {
+                // O programa fechou antes de escolher o arquivo; ele vai na próxima rodada.
+                if let Err(e) = escolher_arquivo(&p.rustdesk_id, &p.pasta) {
+                    log::warn!("Infinity: {}", e);
+                }
+                continue;
+            }
             let passo = tentar_envio(p.clone());
             if let Passo::Sair { apagar: true } = passo {
                 if let Err(e) = std::fs::remove_file(&p.arquivo) {
@@ -2032,6 +2066,63 @@ mod test {
             escolher_sessao(&lista, &p.rustdesk_id, p.inicio).as_deref(),
             Some(SESSAO_1)
         );
+    }
+
+    /// O técnico fecha o programa logo depois da sessão: quando `enviar_gravacao_ao_fim` volta,
+    /// a gravação já tem de estar no disco da fila (a thread dela pode não chegar a rodar).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_esta_na_fila_assim_que_a_sessao_acaba() {
+        let pasta = pasta_de_teste("fecha-logo", 1_795_600_100, &[("a.mp4", 10), ("b.mp4", 20)]);
+        let nome = pasta.to_string_lossy().to_string();
+        let na_fila = || -> Vec<_> { ler_fila().into_iter().filter(|p| p.pasta == nome).collect() };
+
+        enviar_gravacao_ao_fim("900000001".to_owned(), nome.clone());
+        let logo = na_fila();
+        assert_eq!(logo.len(), 1, "a gravação não está na fila ao fim da sessão");
+        assert_eq!(logo[0].inicio, 1_795_600_100);
+
+        // Com o programa aberto, o arquivo escolhido (o maior) toma o lugar da pasta.
+        std::thread::sleep(Duration::from_secs(3));
+        let depois = na_fila();
+        assert_eq!(depois.len(), 1);
+        assert_eq!(depois[0].arquivo, pasta.join("b.mp4").to_string_lossy());
+    }
+
+    /// Ao reabrir, a pasta registrada vira o maior MP4 dela; o `.parcial.mp4` que nunca fechou
+    /// não sobe, e a pasta sem MP4 pronto sai da fila.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_registrada_pela_pasta_e_retomada() {
+        let retomar = |teste: &str, inicio: i64, arquivos: &[(&str, usize)]| {
+            let nome = pasta_de_teste(teste, inicio, arquivos)
+                .to_string_lossy()
+                .to_string();
+            let registrada = fila_gravacao::Pendente {
+                pasta: nome.clone(),
+                arquivo: nome.clone(),
+                rustdesk_id: "900000001".to_owned(),
+                inicio,
+                sessao: None,
+                tentativas: 0,
+                // a thread da fila de outro teste não mexe neste
+                proxima_em: i64::MAX,
+                criado_em: inicio,
+            };
+            alterar_fila(|l| fila_gravacao::adicionar(l, registrada)).unwrap();
+            escolher_arquivo("900000001", &nome).unwrap();
+            ler_fila()
+                .into_iter()
+                .filter(|p| p.pasta == nome)
+                .collect::<Vec<_>>()
+        };
+        let mp4s = [("a.mp4", 10), ("b.mp4", 20), ("c.parcial.mp4", 30)];
+        let fila = retomar("retoma", 1_795_600_200, &mp4s);
+        assert_eq!(fila.len(), 1);
+        assert!(fila[0].arquivo.ends_with("b.mp4"));
+        assert_eq!(fila[0].criado_em, 1_795_600_200);
+
+        assert!(retomar("so-parcial", 1_795_600_300, &[("c.parcial.mp4", 30)]).is_empty());
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
