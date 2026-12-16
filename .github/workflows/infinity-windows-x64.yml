@@ -132,6 +132,29 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      # O Git for Windows das imagens de 12/2026 nao traz mais `unzip`, que a
+      # flutter-action v2.12.0 chama para abrir o SDK. O tar.exe do Windows le zip, e
+      # assim nada de terceiros entra a mais no job cuja saida e assinada.
+      - name: Garantir unzip para a flutter-action
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v unzip >/dev/null; then echo "unzip da imagem"; exit 0; fi
+          mkdir -p "$RUNNER_TEMP/unzip-tar"
+          cat > "$RUNNER_TEMP/unzip-tar/unzip" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ $# -ne 5 || "$1 $2 $4" != "-q -o -d" ]]; then
+            echo "unzip-tar: chamada inesperada: $*" >&2
+            exit 2
+          fi
+          mkdir -p "$5"
+          "$(cygpath --sysdir)/tar.exe" -xf "$3" -C "$5"
+          SH
+          chmod +x "$RUNNER_TEMP/unzip-tar/unzip"
+          cygpath -w "$RUNNER_TEMP/unzip-tar" >> "$GITHUB_PATH"
+          echo "unzip ausente na imagem: usando o tar.exe do Windows"
+
       - name: Install flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
         with:
