@@ -3647,6 +3647,9 @@ pub async fn handle_hash(
     let conn_type = lc.read().unwrap().conn_type;
     let com_video = conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA;
     if !outro_servidor && !is_terminal {
+        // Antes das chamadas à API: a sessão no core nasceu quando a conexão abriu.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let inicio = crate::infinity::agora();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (prova, gravacao) = {
             let grava = async {
@@ -3664,10 +3667,13 @@ pub async fn handle_hash(
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let pasta = match &gravacao {
-                Some(c) if c.grava() => Some(crate::infinity::pasta_da_gravacao(&peer_id)),
+                Some((c, desvio)) if c.grava() => Some(crate::infinity::pasta_da_gravacao(
+                    &peer_id,
+                    inicio + desvio,
+                )),
                 _ => None,
             };
-            let modo = gravacao.as_ref().map(|c| c.modo.texto()).unwrap_or_default();
+            let modo = gravacao.as_ref().map(|(c, _)| c.modo.texto()).unwrap_or_default();
             if pasta.is_some() {
                 log::info!(
                     "Infinity: a empresa grava as sessões (modo {}); a gravação vai ao Infinity",
@@ -3731,7 +3737,8 @@ async fn send_login(
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
-    // Infinity Remote: a prova é de uso único; o próximo login (senha digitada) vai sem ela.
+    // Infinity Remote: a prova é de uso único; o próximo login (senha digitada) vai sem ela, e o
+    // computador atendido usa a deste (`prova_da_conexao`).
     lc.write().unwrap().infinity_prova.clear();
     allow_err!(peer.send(&msg_out).await);
 }

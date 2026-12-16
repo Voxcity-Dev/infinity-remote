@@ -1128,6 +1128,27 @@ fn pedido_para(rustdesk_id: &str) -> Option<String> {
     }
 }
 
+/// No computador atendido: a prova que vale para este login. O programa do técnico só a manda no
+/// 1º login da conexão; com a senha digitada, o 2º vem sem ela, e a auditoria "autorizada"
+/// sairia sem técnico. Por isso a prova fica guardada por conexão e volta nos logins seguintes
+/// do mesmo `my_id`. De outro id, é esquecida. Serve só para a auditoria: o acesso sem ninguém
+/// olha a prova que veio no próprio login.
+pub fn prova_da_conexao(
+    guardada: &mut Option<(String, String)>,
+    my_id: &str,
+    prova_do_login: &str,
+) -> String {
+    if token_valido(prova_do_login, PREFIXO_PROVA) {
+        *guardada = Some((my_id.to_owned(), prova_do_login.to_owned()));
+    } else if guardada.as_ref().map_or(false, |(id, _)| id != my_id) {
+        *guardada = None;
+    }
+    guardada
+        .as_ref()
+        .map(|(_, prova)| prova.clone())
+        .unwrap_or_default()
+}
+
 /// Antes de conectar: o técnico logado no Infinity pede a prova de acesso (vale 2 min, uso
 /// único) para este computador. Sem login, computador de outra empresa ou API fora do ar:
 /// None, e a conexão segue o fluxo normal (senha ou o Permitir de quem está no PC).
@@ -1205,7 +1226,8 @@ mod gravacao {
     const TEMPO_LIMITE_UPLOAD: Duration = Duration::from_secs(60 * 60);
     /// Distância máxima, para trás e para a frente, entre o início da conexão aqui (nome da
     /// pasta) e o da sessão no core. Os dois nascem no mesmo login, com segundos de diferença,
-    /// mesmo quando o ⏺ é ligado horas depois: a folga é só para o relógio dos dois lados.
+    /// mesmo quando o ⏺ é ligado horas depois, e o daqui já vem no relógio do servidor
+    /// (`desvio_do_relogio`): a folga é para a rede e para a resposta sem `Date`.
     const FOLGA_DO_INICIO_SEG: i64 = 120;
 
     /// Como a empresa grava as sessões (#51387).
@@ -1275,9 +1297,16 @@ mod gravacao {
         })
     }
 
+    /// Quantos segundos somar ao relógio deste PC para chegar ao do servidor, pelo cabeçalho
+    /// `Date` de uma resposta que chegou em `chegou_em` (relógio do PC). Sem `Date` legível: 0.
+    pub fn desvio_do_relogio(date: Option<&str>, chegou_em: i64) -> i64 {
+        date.and_then(|d| hbb_common::chrono::DateTime::parse_from_rfc2822(d.trim()).ok())
+            .map_or(0, |d| d.timestamp() - chegou_em)
+    }
+
     /// Antes de conectar: a empresa do técnico grava as sessões? Sem login no Infinity ou
-    /// API fora do ar: None (não grava pelo Infinity).
-    pub async fn config_da_gravacao() -> Option<ConfigDaGravacao> {
+    /// API fora do ar: None (não grava pelo Infinity). Vai junto o `desvio_do_relogio`.
+    pub async fn config_da_gravacao() -> Option<(ConfigDaGravacao, i64)> {
         let token = token_do_tecnico()?;
         let base = api_base();
         if base.is_empty() {
@@ -1292,16 +1321,18 @@ mod gravacao {
         )
         .await
         .ok()?;
+        let desvio = desvio_do_relogio(r.cabecalho("date"), agora());
         if r.status != 200 {
             log::info!("Infinity: sem configuração de gravação (status {})", r.status);
             return None;
         }
-        ler_config_da_gravacao(&r.corpo)
+        Some((ler_config_da_gravacao(&r.corpo)?, desvio))
     }
 
     /// Pasta só desta conexão: `<vídeos>/Infinity/<id do computador>-<início em segundos>`.
-    pub fn pasta_da_gravacao(rustdesk_id: &str) -> String {
-        let inicio = hbb_common::chrono::Utc::now().timestamp();
+    /// `inicio` é o da conexão no relógio do servidor, o mesmo do `iniciada_em` do core: com o
+    /// do PC errado, a gravação subia na sessão vizinha ou em nenhuma.
+    pub fn pasta_da_gravacao(rustdesk_id: &str, inicio: i64) -> String {
         Path::new(&crate::ui_interface::video_save_directory(false))
             .join("Infinity")
             .join(format!("{}-{}", rustdesk_id, inicio))
@@ -1504,7 +1535,8 @@ mod gravacao {
     /// Leitura-alteração-escrita do arquivo da fila.
     static TRAVA_DA_FILA: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn agora() -> i64 {
+    /// Agora, no relógio deste PC.
+    pub fn agora() -> i64 {
         hbb_common::chrono::Utc::now().timestamp()
     }
 
@@ -1864,6 +1896,25 @@ mod gravacao {
 mod test {
     use super::*;
 
+    /// Senha digitada: o 2º login da conexão vem sem a prova, e a auditoria ainda a leva.
+    #[test]
+    fn prova_vale_para_os_logins_seguintes_da_conexao() {
+        let p1 = format!("{}{}", PREFIXO_PROVA, "A".repeat(43));
+        let p2 = format!("{}{}", PREFIXO_PROVA, "B".repeat(43));
+        let mut g = None;
+        assert_eq!(prova_da_conexao(&mut g, "700000001", ""), "");
+        assert_eq!(prova_da_conexao(&mut g, "700000001", &p1), p1);
+        // senha errada e depois a certa
+        assert_eq!(prova_da_conexao(&mut g, "700000001", ""), p1);
+        assert_eq!(prova_da_conexao(&mut g, "700000001", ""), p1);
+        // fora do formato não toma o lugar da boa; uma nova, sim
+        assert_eq!(prova_da_conexao(&mut g, "700000001", "irp_curta"), p1);
+        assert_eq!(prova_da_conexao(&mut g, "700000001", &p2), p2);
+        // outro id na mesma conexão não herda a prova, nem a devolve ao primeiro
+        assert_eq!(prova_da_conexao(&mut g, "700000002", ""), "");
+        assert_eq!(prova_da_conexao(&mut g, "700000001", ""), "");
+    }
+
     #[test]
     fn valida_tokens() {
         let t = format!("ird_{}", "A".repeat(43));
@@ -2017,6 +2068,48 @@ mod test {
         assert_eq!(subiu_em, SESSAO_1);
         assert_eq!(no_disco_no_post.as_deref(), Some(SESSAO_1));
         assert!(matches!(passo, Passo::Sair { apagar: true }));
+    }
+
+    /// Duas conexões ao mesmo computador com 40 s entre elas, no PC com o relógio errado: cada
+    /// gravação acha a própria sessão, porque o início vai no relógio do servidor.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gravacao_acha_a_sessao_com_o_relogio_do_pc_errado() {
+        let data = |t: i64| {
+            hbb_common::chrono::DateTime::from_timestamp(t, 0)
+                .unwrap()
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+        };
+        let s1 = 1_795_600_000;
+        let s2 = s1 + 40;
+        let (a, b) = (
+            lista_com_uma_sessao(SESSAO_1, s1),
+            lista_com_uma_sessao(SESSAO_2, s2),
+        );
+        let lista = format!("{},{}", &a[..a.len() - 1], &b[1..]);
+        // Sem a correção, 30 s de adiantamento bastam para trocar a 1ª gravação de sessão.
+        assert_eq!(
+            escolher_sessao(&lista, "900000001", s1 + 30).as_deref(),
+            Some(SESSAO_2)
+        );
+        for erro in [-3 * 3600, -300, -30, 0, 30, 80, 300, 3 * 3600] {
+            for (quando, sessao) in [(s1, SESSAO_1), (s2, SESSAO_2)] {
+                // A resposta chega 2 s depois do início da conexão.
+                let desvio = desvio_do_relogio(Some(&data(quando + 2)), quando + 2 + erro);
+                let pasta = pasta_da_gravacao("900000001", quando + erro + desvio);
+                let inicio = pasta.rsplit_once('-').unwrap().1.parse().unwrap();
+                assert_eq!(
+                    escolher_sessao(&lista, "900000001", inicio).as_deref(),
+                    Some(sessao),
+                    "relógio do PC com {} s de erro",
+                    erro
+                );
+            }
+        }
+        // Sem `Date`, ou ilegível, vale o relógio do PC.
+        assert_eq!(desvio_do_relogio(None, s1), 0);
+        assert_eq!(desvio_do_relogio(Some("ontem"), s1), 0);
     }
 
     /// Sem conseguir guardar a sessão na fila (aqui, o pendente não está nela), não sobe nada.

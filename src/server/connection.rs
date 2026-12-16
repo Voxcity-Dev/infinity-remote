@@ -364,6 +364,8 @@ pub struct Connection {
     /// Infinity Remote: nome da empresa cujo técnico entrou sem ninguém no computador (o
     /// aviso da sessão o mostra); vazio nos outros acessos.
     infinity_empresa: String,
+    // Infinity Remote (#51392): (my_id, prova irp_) do login que a trouxe nesta conexão.
+    infinity_prova_guardada: Option<(String, String)>,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -559,6 +561,7 @@ impl Connection {
             portable: Default::default(),
             from_switch: false,
             infinity_empresa: String::new(),
+            infinity_prova_guardada: None,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -2462,6 +2465,12 @@ impl Connection {
 
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
+        // Infinity Remote (#51392): a senha digitada vem num 2º login, sem a prova.
+        self.lr.infinity_prova = crate::infinity::prova_da_conexao(
+            &mut self.infinity_prova_guardada,
+            &lr.my_id,
+            &lr.infinity_prova,
+        );
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
         if let Some(o) = lr.option.as_ref() {
             self.options_in_login = Some(o.clone());
