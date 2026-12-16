@@ -53,6 +53,12 @@ env:
   JSIGN_VERSION: "7.5"
   JSIGN_JAR_SHA256: "602a51c3545a6dc4fb99bd2ea7152b26d1345916d0c93ddfbd5936cb735af91c"
   CERTUM_TSA_URL: "http://time.certum.pl/"
+  # Binarios de terceiros baixados no build. `main` e `driver` sao tags moveis: o
+  # hash fica aqui, e nao ao lado do arquivo, e divergencia derruba o build.
+  FLUTTER_ENGINE_WIN_ZIP_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+  USBMMIDD_ZIP_SHA256: "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51"
+  PRINTER_DRIVER_ZIP_SHA256: "c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5"
+  PRINTER_ADAPTER_ZIP_SHA256: "e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781"
 
 jobs:
   generate-bridge:
@@ -139,6 +145,11 @@ jobs:
           flutter doctor -v
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          $actual = (Get-FileHash -Path windows-x64-release.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:FLUTTER_ENGINE_WIN_ZIP_SHA256) {
+            throw "SHA256 divergente em windows-x64-release.zip (obtido=$actual, esperado=$($env:FLUTTER_ENGINE_WIN_ZIP_SHA256))"
+          }
+          Write-Host "OK SHA256 windows-x64-release.zip ($actual)"
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
           mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
 
@@ -191,32 +202,31 @@ jobs:
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           mv ./flutter/build/windows/x64/runner/Release ./rustdesk
 
-          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          function Download-Verified {
+            param([string]$Uri, [string]$OutFile, [string]$ExpectedSha256)
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile
+            $actual = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $ExpectedSha256) {
+              throw "SHA256 divergente em $OutFile (obtido=$actual, esperado=$ExpectedSha256)"
+            }
+            Write-Host "OK SHA256 $OutFile ($actual)"
+          }
+
+          Download-Verified "https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip" "usbmmidd_v2.zip" $env:USBMMIDD_ZIP_SHA256
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           Remove-Item -Path usbmmidd_v2\Win32 -Recurse
           Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
           mv -Force .\usbmmidd_v2 ./rustdesk
 
-          try {
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/sha256sums -OutFile sha256sums
-            $checksum_driver = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*rustdesk_printer_driver_v4-1.4\.zip$').Matches.Groups[1].Value
-            $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
-            $checksum_adapter = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*printer_driver_adapter\.zip$').Matches.Groups[1].Value
-            $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
-            if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {
-                Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
-                mkdir ./rustdesk/drivers
-                mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
-                Expand-Archive printer_driver_adapter.zip -DestinationPath .
-                mv -Force .\printer_driver_adapter.dll ./rustdesk
-            } else {
-                Write-Output "printer driver checksums do not match, ignore the files."
-            }
-          } catch {
-              Write-Host "Ignore the printer driver error."
-          }
+          # O printer_driver_adapter.dll fica na raiz do ./rustdesk e sai assinado como
+          # Voxcity: hash errado ou download que falha derruba o build, sem seguir sem ele.
+          Download-Verified "https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip" "rustdesk_printer_driver_v4-1.4.zip" $env:PRINTER_DRIVER_ZIP_SHA256
+          Download-Verified "https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip" "printer_driver_adapter.zip" $env:PRINTER_ADAPTER_ZIP_SHA256
+          Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+          mkdir ./rustdesk/drivers
+          mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+          Expand-Archive printer_driver_adapter.zip -DestinationPath .
+          mv -Force .\printer_driver_adapter.dll ./rustdesk
 
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

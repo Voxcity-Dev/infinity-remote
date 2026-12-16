@@ -57,8 +57,11 @@ nomes `rustdesk` e ficaram fora depois do rename: não foram ajustados nem testa
   `nuget`/`msbuild`) atrás do GitHub Environment protegido `windows-signing` (com aprovação
   do dono); artefatos intermediários `staging-*` têm retenção de 1 dia e são removidos ao
   fim do run; `ambiente=prod` exige `assinar=true` e recusa qualquer artefato `-unsigned` ou
-  extra. Opcionalmente, a variável `SIGN_EXPECTED_PUBLISHER` no mesmo Environment valida o
-  nome exato do editor no certificado.
+  extra. Opcionalmente, a variável `SIGN_EXPECTED_PUBLISHER` no mesmo Environment exige que o
+  nome do editor no certificado contenha esse trecho (sem diferenciar maiúsculas).
+- Os binários de terceiros baixados no build Windows (motor do Flutter, `usbmmidd_v2` e os
+  drivers de impressora) têm o SHA-256 fixado no `env:` do workflow; hash diferente derruba o
+  build. Ao trocar a versão de um deles, atualize o hash no mesmo commit.
 
 ## Ambientes de build
 
