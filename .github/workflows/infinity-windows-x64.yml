@@ -399,7 +399,7 @@ jobs:
           EXE_NAME=$(python3 build-env/windows/assinatura.py nome-artefato --versao "$VERSION" --ambiente "$AMBIENTE" --ext exe --assinado true | tr -d '\r')
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
-          pip3 install -r requirements.txt
+          pip3 install --require-hashes --only-binary :all: -r requirements-infinity-windows.txt
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
@@ -670,7 +670,7 @@ jobs:
           EXE_NAME=$(python3 build-env/windows/assinatura.py nome-artefato --versao "$VERSION" --ambiente homolog --ext exe --assinado false | tr -d '\r')
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
-          pip3 install -r requirements.txt
+          pip3 install --require-hashes --only-binary :all: -r requirements-infinity-windows.txt
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput

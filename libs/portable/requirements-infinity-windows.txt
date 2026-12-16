@@ -1,0 +1,5 @@
+# Infinity Remote: usado apenas pelo infinity-windows-x64.yml, que assina o .exe montado aqui.
+# Hash da wheel de Python 3.12 x64 (o do windows-2022). Se a imagem trocar de Python, o pip
+# falha de proposito: ponha aqui o hash da wheel nova.
+# O requirements.txt segue como no upstream (flutter-build.yml e build.py, outros Pythons).
+brotli==1.2.1 --hash=sha256:f5342b8256476554b4045db8b7bf4dc4044d0405485f220f0cd80764bc0d7faf
