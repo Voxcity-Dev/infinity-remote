@@ -1092,13 +1092,24 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   // dado na pergunta única da janela principal e revogável aqui. Sem o nome da empresa,
   // fica desligado e não dá para ligar (Card VoxPlan #34143).
   Widget infinity(context) {
-    bool enabled = !locked && infinityConsentimentoDisponivel();
+    final idNaTela = infinityEmpresaId();
+    final empresaNaTela = infinityEmpresa();
+    bool enabled = !locked &&
+        infinityComputadorNaEmpresa() &&
+        empresaNaTela.isNotEmpty &&
+        idNaTela.isNotEmpty;
     return _Card(title: 'Infinity Remote', children: [
-      _OptionCheckBox(context, infinityTextoDoConsentimento(),
+      _OptionCheckBox(
+          context,
+          infinityTextoDoConsentimento(empresa: empresaNaTela),
           kInfinityOpcaoSemNinguem,
           enabled: enabled,
           optGetter: infinityConsentimentoDado,
-          optSetter: (_, v) => infinityGravarConsentimento(v)),
+          optSetter: (_, v) => infinityGravarConsentimento(v,
+              idNaTela: idNaTela, empresaNaTela: empresaNaTela),
+          update: (_) {
+            if (mounted) setState(() {});
+          }),
       Text(
         translate('infinity-sem-ninguem-dica'),
         style: TextStyle(

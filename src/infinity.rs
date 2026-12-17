@@ -432,7 +432,7 @@ pub fn gravar_convite(convite: &str) -> bool {
 /// pelo mapa (fica a do serviço). Trocar de empresa só por `OPCAO_TROCA_DE_CHAVE`, que vem
 /// do caminho elevado: grava a chave nova e apaga o segredo (o próximo sysinfo pede um
 /// novo). A troca com a mesma chave de hoje é ignorada (a interface pode reenviar o mapa).
-pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String, String>) {
+pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String, String>) -> bool {
     let manter = |novas: &mut std::collections::HashMap<String, String>, k: &str| {
         let atual = Config::get_option(k);
         if atual.is_empty() {
@@ -466,9 +466,13 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
         .remove(OPCAO_TROCA_DE_CHAVE)
         .and_then(|c| chave_colada(&c));
     let chave_atual = Config::get_option(OPCAO_CHAVE);
+    let ja_tinha_vinculo =
+        segredo().is_some() || !Config::get_option(OPCAO_EMPRESA_ID).is_empty();
     let mut limpar_erro_agora = convite_novo || tentar_mudou;
+    let mut trocou_empresa = false;
     match troca {
         Some(nova) if nova != chave_atual.trim() || segredo().is_none() => {
+            let mudou_chave = nova != chave_atual.trim();
             novas.insert(OPCAO_CHAVE.to_owned(), nova);
             novas.remove(OPCAO_SEGREDO);
             // O nome e o consentimento eram da empresa antiga: na nova, pergunta de novo.
@@ -478,6 +482,7 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
             novas.remove(OPCAO_SEM_NINGUEM_EMPRESA);
             novas.remove(OPCAO_SEM_NINGUEM_EMPRESA_ID);
             limpar_erro_agora = true;
+            trocou_empresa = troca_de_chave_exige_desconexao(mudou_chave, ja_tinha_vinculo);
             log::info!("Infinity: chave da empresa trocada; o segredo será pedido de novo");
         }
         _ => {
@@ -493,6 +498,7 @@ pub fn preservar_opcoes_do_servico(novas: &mut std::collections::HashMap<String,
     if limpar_erro_agora {
         novas.remove(OPCAO_ERRO);
     }
+    trocou_empresa
 }
 
 /// Envia o convite do nome do instalador ao serviço já instalado pela IPC, sem tocar na
@@ -632,9 +638,28 @@ pub async fn pedir_troca_de_chave(chave: &str) -> ResultType<()> {
     Ok(())
 }
 
+pub(crate) fn troca_de_chave_exige_desconexao(mudou_chave: bool, ja_tinha_vinculo: bool) -> bool {
+    mudou_chave || ja_tinha_vinculo
+}
+
+pub(crate) fn sysinfo_trocou_empresa(
+    aceito: bool,
+    com_convite: bool,
+    tinha_segredo: bool,
+    empresa_id_anterior: &str,
+    id_novo: Option<&str>,
+) -> bool {
+    match id_novo {
+        Some(novo) if !empresa_id_anterior.is_empty() => empresa_id_anterior != novo,
+        Some(_) => aceito && com_convite && tinha_segredo,
+        None => aceito && com_convite && (tinha_segredo || !empresa_id_anterior.is_empty()),
+    }
+}
+
 pub struct RespostaSysinfo {
     pub texto: String,
     pub erro: Option<String>,
+    pub trocou_empresa: bool,
 }
 
 /// POST /api/sysinfo com o segredo (ou o pedido de um novo). Guarda o segredo que vier no
@@ -681,8 +706,13 @@ pub async fn post_sysinfo(
                 registrar_erro(cod);
             }
         }
-        return Ok(RespostaSysinfo { texto, erro });
+        return Ok(RespostaSysinfo {
+            texto,
+            erro,
+            trocou_empresa: false,
+        });
     }
+    let empresa_id_anterior = Config::get_option(OPCAO_EMPRESA_ID);
     if tinha.is_none() {
         if let Some(s) = r.cabecalho(CABECALHO_SEGREDO) {
             let s = s.trim();
@@ -696,6 +726,13 @@ pub async fn post_sysinfo(
     }
     let aceito = texto == "SYSINFO_UPDATED";
     let id = r.cabecalho(CABECALHO_EMPRESA_ID).and_then(id_de_empresa);
+    let trocou_empresa = sysinfo_trocou_empresa(
+        aceito,
+        com_convite,
+        tinha.is_some(),
+        &empresa_id_anterior,
+        id.as_deref(),
+    );
     match id {
         Some(id) => {
             if Config::get_option(OPCAO_EMPRESA_ID) != id {
@@ -706,7 +743,7 @@ pub async fn post_sysinfo(
             }
         }
         None if aceito && (com_convite || !Config::get_option(OPCAO_EMPRESA_ID).is_empty()) => {
-            // Aceito sem o id (convite, ou core de antes do #51392): não se sabe a empresa.
+            // Aceito sem o id (convite, ou servidor sem suporte ao cabeçalho): não se sabe a empresa.
             esquecer_empresa();
             log::warn!(
                 "Infinity: sysinfo aceito sem o id da empresa; acesso sem ninguém desligado"
@@ -728,7 +765,11 @@ pub async fn post_sysinfo(
     }
     if texto == "SYSINFO_UPDATED" {
         limpar_erro();
-        return Ok(RespostaSysinfo { texto, erro: None });
+        return Ok(RespostaSysinfo {
+            texto,
+            erro: None,
+            trocou_empresa,
+        });
     }
     let (erro, deve_registrar) = classificar_erro_sysinfo(
         r.status,
@@ -742,7 +783,11 @@ pub async fn post_sysinfo(
             registrar_erro(cod);
         }
     }
-    Ok(RespostaSysinfo { texto, erro })
+    Ok(RespostaSysinfo {
+        texto,
+        erro,
+        trocou_empresa,
+    })
 }
 /// O nome, o id e o consentimento da empresa de antes saem (o consentimento volta a ser
 /// perguntado quando o nome e o id chegarem). O id sai primeiro: sem id, nada vale.
@@ -933,6 +978,9 @@ pub async fn autorizar_acesso(peer_id: &str, prova: &str) -> Result<String, Recu
 // (Linux sem Secret Service, celular), fica na config como antes, com aviso no log. O token
 // que um programa anterior deixou em texto vai para o cofre na 1ª leitura.
 
+/// Sinal local (interface) de que o cofre do sistema falhou ao guardar o token do técnico.
+pub const OPCAO_LOCAL_COFRE_INDISPONIVEL: &str = "infinity-cofre-indisponivel";
+
 /// O que fica no lugar do token na config local quando ele está no cofre.
 pub const MARCA_DO_COFRE: &str = "infinity-cofre";
 const CHAVE_DO_TOKEN: &str = "access_token";
@@ -1004,10 +1052,31 @@ lazy_static::lazy_static! {
     static ref TOKEN_DO_COFRE: std::sync::Mutex<Option<String>> = Default::default();
 }
 
+/// Evita tentar o cofre repetidamente em cada leitura após falha nesta execução.
+static COFRE_FALHOU_NO_PROCESSO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn lembrar_do_cofre(token: Option<String>) {
     if let Ok(mut t) = TOKEN_DO_COFRE.lock() {
         *t = token;
     }
+}
+
+/// Resultado da tentativa de guardar o token `irm_` no cofre: valor que vai em `access_token`
+/// na config local e se o aviso de cofre indisponível deve ficar ligado para a interface.
+pub(crate) fn destino_do_token(token: &str, guardou_no_cofre: bool) -> (String, bool) {
+    if guardou_no_cofre {
+        (MARCA_DO_COFRE.to_owned(), false)
+    } else {
+        (token.to_owned(), true)
+    }
+}
+
+fn sinalizar_cofre_indisponivel(indisponivel: bool) {
+    LocalConfig::set_option(
+        OPCAO_LOCAL_COFRE_INDISPONIVEL.to_owned(),
+        if indisponivel { "Y" } else { "" }.to_owned(),
+    );
 }
 
 /// Grava o token do técnico: o irm_ no cofre (a config fica com a marca); vazio apaga dos
@@ -1016,16 +1085,21 @@ pub fn guardar_token(token: &str) {
     if token.is_empty() || !token.starts_with(PREFIXO_TOKEN_TECNICO) {
         lembrar_do_cofre(None);
         cofre::apagar();
+        COFRE_FALHOU_NO_PROCESSO.store(false, std::sync::atomic::Ordering::Relaxed);
+        sinalizar_cofre_indisponivel(false);
         LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), token.to_owned());
         return;
     }
-    let na_config = if cofre::guardar(token) {
+    let guardou = cofre::guardar(token);
+    let (na_config, cofre_indisponivel) = destino_do_token(token, guardou);
+    COFRE_FALHOU_NO_PROCESSO.store(cofre_indisponivel, std::sync::atomic::Ordering::Relaxed);
+    if guardou {
         lembrar_do_cofre(Some(token.to_owned()));
-        MARCA_DO_COFRE.to_owned()
     } else {
+        lembrar_do_cofre(None);
         log::warn!("Infinity: sem cofre do sistema; o token fica na config local");
-        token.to_owned()
-    };
+    }
+    sinalizar_cofre_indisponivel(cofre_indisponivel);
     LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), na_config);
 }
 
@@ -1042,10 +1116,17 @@ pub fn token_guardado() -> String {
             lido.unwrap_or_default()
         }
         OndeEsta::EmTexto => {
-            // Deixado em texto por um programa anterior (ou sem cofre): tenta levar ao cofre.
-            if cofre::guardar(&na_config) {
-                lembrar_do_cofre(Some(na_config.clone()));
-                LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), MARCA_DO_COFRE.to_owned());
+            // Deixado em texto por um programa anterior (ou sem cofre): tenta levar ao cofre
+            // uma vez por execução (sem martelar D-Bus/Keychain a cada leitura se já falhou).
+            if !COFRE_FALHOU_NO_PROCESSO.load(std::sync::atomic::Ordering::Relaxed) {
+                if cofre::guardar(&na_config) {
+                    lembrar_do_cofre(Some(na_config.clone()));
+                    sinalizar_cofre_indisponivel(false);
+                    LocalConfig::set_option(CHAVE_DO_TOKEN.to_owned(), MARCA_DO_COFRE.to_owned());
+                } else {
+                    COFRE_FALHOU_NO_PROCESSO.store(true, std::sync::atomic::Ordering::Relaxed);
+                    sinalizar_cofre_indisponivel(true);
+                }
             }
             na_config
         }
@@ -2781,6 +2862,59 @@ mod test {
         assert!(!cache.contains(&t) && cache.contains("sha256:"));
         assert_eq!(cache_sem_token("nao json".to_owned()), "nao json");
         assert!(!eh_a_chave_do_token("user_info"));
+        // Resultado do cofre decide se o aviso de cofre indisponível liga.
+        assert_eq!(destino_do_token(&t, true), (MARCA_DO_COFRE.to_owned(), false));
+        assert_eq!(destino_do_token(&t, false), (t.clone(), true));
+        // IPC Wayland aceita exclusivamente a chave do Wayland.
+        #[cfg(not(target_os = "ios"))]
+        {
+            assert!(crate::ipc::eh_chave_wayland_permitida("wayland-restore-token"));
+            assert!(!crate::ipc::eh_chave_wayland_permitida("access_token"));
+            assert!(!crate::ipc::eh_chave_wayland_permitida("infinity-segredo"));
+        }
+    }
+
+    #[test]
+    fn troca_de_empresa_sinaliza_desconexao_e_salva_normal_nao() {
+        let mut opcoes_normais = std::collections::HashMap::new();
+        assert!(!preservar_opcoes_do_servico(&mut opcoes_normais));
+
+        let nova_chave = format!("irk_{}", "Z".repeat(43));
+        let mut opcoes_troca = std::collections::HashMap::new();
+        opcoes_troca.insert(OPCAO_TROCA_DE_CHAVE.to_owned(), nova_chave.clone());
+        assert!(preservar_opcoes_do_servico(&mut opcoes_troca));
+        assert_eq!(
+            opcoes_troca.get(OPCAO_CHAVE).map(String::as_str),
+            Some(nova_chave.as_str())
+        );
+        assert!(!opcoes_troca.contains_key(OPCAO_SEGREDO));
+        assert!(!opcoes_troca.contains_key(OPCAO_SEM_NINGUEM));
+        assert!(!opcoes_troca.contains_key(OPCAO_SEM_NINGUEM_EMPRESA_ID));
+
+        // Reenvio da mesma chave sem vínculo prévio não desconecta sessões.
+        assert!(!troca_de_chave_exige_desconexao(false, false));
+        assert!(troca_de_chave_exige_desconexao(true, false));
+        assert!(troca_de_chave_exige_desconexao(false, true));
+    }
+
+    #[test]
+    fn sysinfo_detecta_troca_de_empresa_e_ignora_primeiro_vinculo() {
+        let a = "11111111-aaaa-4111-8111-111111111111";
+        let b = "22222222-bbbb-4222-8222-222222222222";
+        // Primeiro vínculo sem empresa anterior não derruba conexões.
+        assert!(!sysinfo_trocou_empresa(true, false, false, "", Some(a)));
+        assert!(!sysinfo_trocou_empresa(true, true, false, "", Some(a)));
+        // Mesma empresa não derruba.
+        assert!(!sysinfo_trocou_empresa(true, true, true, a, Some(a)));
+        // Empresa diferente derruba.
+        assert!(sysinfo_trocou_empresa(true, true, true, a, Some(b)));
+        assert!(sysinfo_trocou_empresa(true, false, true, a, Some(b)));
+        // Convite aceito em máquina já pareada sem id anterior ou sem id retornado derruba.
+        assert!(sysinfo_trocou_empresa(true, true, true, "", Some(b)));
+        assert!(sysinfo_trocou_empresa(true, true, true, a, None));
+        assert!(sysinfo_trocou_empresa(true, true, true, "", None));
+        // Convite recusado sem troca de id não derruba.
+        assert!(!sysinfo_trocou_empresa(false, true, true, a, None));
     }
 
     #[test]

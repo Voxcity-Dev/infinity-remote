@@ -927,8 +927,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
                 // Infinity Remote: a interface manda o mapa inteiro (ui_interface::set_option),
                 // às vezes atrasado; o segredo e o que o serviço escreve não voltam atrás.
-                crate::infinity::preservar_opcoes_do_servico(&mut value);
+                let trocou_empresa = crate::infinity::preservar_opcoes_do_servico(&mut value);
                 Config::set_options(value);
+                if trocou_empresa {
+                    #[cfg(not(target_os = "ios"))]
+                    crate::hbbs_http::sync::desconectar_conexoes_ativas();
+                }
                 allow_err!(stream.send(&Data::Options(None)).await);
             }
         },
@@ -1041,7 +1045,20 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::WaylandScreencastRestoreToken((key, value)) => {
-            let v = if value == "get" {
+            // Só a chave de restauração do Wayland pode ser lida ou limpa por este comando IPC;
+            // aceitar chave arbitrária exporia opções sensíveis como `access_token`.
+            let v = if !eh_chave_wayland_permitida(&key) {
+                log::warn!(
+                    "Infinity: chave IPC recusada em WaylandScreencastRestoreToken"
+                );
+                if value == "clear" {
+                    Some("denied".to_owned())
+                } else if value == "get" {
+                    Some("".to_owned())
+                } else {
+                    None
+                }
+            } else if value == "get" {
                 let opt = get_local_option(key.clone());
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -1995,12 +2012,18 @@ pub async fn hwcodec_process() {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn get_wayland_screencast_restore_token(key: String) -> ResultType<String> {
+    if !eh_chave_wayland_permitida(&key) {
+        return Ok("".to_owned());
+    }
     let v = handle_wayland_screencast_restore_token(key, "get".to_owned()).await?;
     Ok(v.unwrap_or_default())
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn clear_wayland_screencast_restore_token(key: String) -> ResultType<bool> {
+    if !eh_chave_wayland_permitida(&key) {
+        return Ok(false);
+    }
     if let Some(v) = handle_wayland_screencast_restore_token(key, "clear".to_owned()).await? {
         return Ok(v.is_empty());
     }
@@ -2093,6 +2116,13 @@ pub async fn get_terminal_session_count() -> ResultType<usize> {
     }
 }
 
+/// Única chave permitida no comando IPC `WaylandScreencastRestoreToken`.
+pub(crate) const WAYLAND_RESTORE_TOKEN_KEY: &str = "wayland-restore-token";
+
+pub(crate) fn eh_chave_wayland_permitida(key: &str) -> bool {
+    key == WAYLAND_RESTORE_TOKEN_KEY
+}
+
 async fn handle_wayland_screencast_restore_token(
     key: String,
     value: String,
@@ -2126,6 +2156,15 @@ mod test {
     fn verify_ffi_enum_data_size() {
         println!("{}", std::mem::size_of::<Data>());
         assert!(std::mem::size_of::<Data>() <= 120);
+    }
+
+    #[test]
+    fn wayland_ipc_aceita_apenas_chave_do_wayland() {
+        assert!(eh_chave_wayland_permitida("wayland-restore-token"));
+        assert!(!eh_chave_wayland_permitida("access_token"));
+        assert!(!eh_chave_wayland_permitida("infinity-segredo"));
+        assert!(!eh_chave_wayland_permitida(""));
+        assert!(!eh_chave_wayland_permitida("wayland-restore-token "));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

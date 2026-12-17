@@ -34,6 +34,19 @@ pub fn signal_receiver() -> broadcast::Receiver<Vec<i32>> {
     SENDER.lock().unwrap().subscribe()
 }
 
+/// Encerra todas as conexões de entrada ativas (usado na troca de empresa e na desvinculação).
+#[cfg(not(target_os = "ios"))]
+pub fn desconectar_conexoes_ativas() {
+    let conns = Connection::alive_conns();
+    if !conns.is_empty() {
+        log::info!(
+            "Infinity: encerrando {} conexão(ões) ativa(s) após mudança de vínculo da empresa",
+            conns.len()
+        );
+        SENDER.lock().unwrap().send(conns).ok();
+    }
+}
+
 #[cfg(not(any(target_os = "ios")))]
 fn start_hbbs_sync() -> broadcast::Sender<Vec<i32>> {
     let (tx, _rx) = broadcast::channel::<Vec<i32>>(16);
@@ -253,6 +266,10 @@ async fn start_hbbs_sync_async() {
                     let tem_chave = infinity_chave.is_some();
                     match crate::infinity::post_sysinfo(&url.replace("heartbeat", "sysinfo"), v, !convite.is_empty(), tem_chave).await {
                         Ok(res)  => {
+                            if res.trocou_empresa {
+                                log::info!("Infinity: empresa alterada no servidor; conexões ativas encerradas");
+                                desconectar_conexoes_ativas();
+                            }
                             let x = res.texto;
                             if !convite.is_empty() {
                                 // Aceito ou recusado, o convite não volta: o 1º sysinfo o gasta.
@@ -325,6 +342,7 @@ async fn start_hbbs_sync_async() {
                         {
                             log::info!("Infinity: computador removido no Infinity; limpando vínculo local");
                             crate::infinity::limpar_vinculo_removido();
+                            desconectar_conexoes_ativas();
                             info_uploaded.uploaded = false;
                             info_uploaded.last_uploaded = None;
                             chave_enviada = None;

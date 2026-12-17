@@ -41,6 +41,8 @@ const kInfinityOpcaoChave = 'infinity-chave';
 const kInfinityOpcaoTrocaDeChave = 'infinity-chave-troca';
 // Local (só desta interface): o aviso da janela principal foi dispensado.
 const kInfinityOpcaoLocalAvisoChave = 'infinity-aviso-chave-dispensado';
+// Local (só desta interface): o cofre do SO não estava disponível ao guardar o token irm_.
+const kInfinityOpcaoLocalCofreIndisponivel = 'infinity-cofre-indisponivel';
 
 const kInfinityOpcaoEmpresa = 'infinity-empresa';
 // O id (tenant_id) da empresa; só o serviço grava (src/infinity.rs, OPCAO_EMPRESA_ID).
@@ -161,13 +163,12 @@ bool infinityConsentimentoDisponivel() =>
 
 /// Rótulo da opção em Configurações: "Técnicos de <empresa> acessam este computador sem
 /// ninguém na frente". Sem o nome, diz que a opção espera o nome (e ela fica desligada).
-String infinityTextoDoConsentimento() {
-  final empresa = infinityEmpresa();
-  if (empresa.isEmpty) {
+String infinityTextoDoConsentimento({String? empresa}) {
+  final nome = empresa ?? infinityEmpresa();
+  if (nome.isEmpty) {
     return translate('infinity-sem-ninguem-sem-nome');
   }
-  return translate('infinity-sem-ninguem-opcao')
-      .replaceAll('{empresa}', empresa);
+  return translate('infinity-sem-ninguem-opcao').replaceAll('{empresa}', nome);
 }
 
 bool _consentimentoPerguntado = false;
@@ -566,6 +567,57 @@ Future<void> infinityPedirChave({bool troca = false, VoidCallback? depois}) asyn
 }
 
 String _erroDispensadoNaSessao = '';
+bool _avisoCofreDispensadoNaSessao = false;
+
+/// Verdadeiro quando o cofre do SO falhou ao guardar o token `irm_` do técnico.
+/// O Rust limpa esta opção no logout ou assim que o cofre volta a aceitar o token.
+bool infinityCofreIndisponivel() =>
+    bind.mainGetLocalOption(key: kInfinityOpcaoLocalCofreIndisponivel) == 'Y';
+
+/// Aviso na janela principal quando o cofre do SO não está disponível (token salvo na config local).
+Widget infinityAvisoDoCofre(BuildContext context, VoidCallback atualizar) {
+  if (!infinityCofreIndisponivel()) {
+    _avisoCofreDispensadoNaSessao = false;
+    return const Offstage();
+  }
+  if (_avisoCofreDispensadoNaSessao) {
+    return const Offstage();
+  }
+  final cor = Theme.of(context).textTheme.titleLarge?.color;
+  const corAviso = Colors.amber;
+  return Container(
+    margin: const EdgeInsets.fromLTRB(20, 12, 16, 0),
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      border: Border.all(color: corAviso.withOpacity(0.7)),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Icon(Icons.lock_open_outlined, size: 16, color: corAviso)
+              .marginOnly(right: 6, top: 2),
+          Expanded(
+            child: Text(translate('infinity-cofre-indisponivel-aviso'),
+                style: TextStyle(fontSize: 12, height: 1.4, color: cor)),
+          ),
+        ]),
+        const SizedBox(height: 6),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: () {
+              _avisoCofreDispensadoNaSessao = true;
+              atualizar();
+            },
+            child: Text(translate('OK')),
+          ),
+        ),
+      ],
+    ),
+  );
+}
 
 /// Aviso da janela principal: mostra erro de pareamento, espera pela confirmação ou o
 /// convite para colar a chave da empresa enquanto o computador não está numa.

@@ -330,5 +330,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("infinity-erro-sem-conexao", "Could not reach Infinity right now. Check your internet connection or click Try again."),
         ("infinity-erro-erro-servidor", "Infinity returned an unexpected error. Please try again in a moment."),
         ("infinity-erro-generico", "Could not link this computer to Infinity right now. Check the key and try again."),
+        ("infinity-cofre-indisponivel-aviso", "The system keyring is not available. Your Infinity session token was saved locally on this computer; enable the system keyring for stronger protection."),
     ].iter().cloned().collect();
 }

@@ -461,6 +461,9 @@ pub fn set_option(key: String, value: String) {
             options.insert(key.clone(), value.clone());
         }
         ipc::set_options(options.clone()).ok();
+        if key == crate::infinity::OPCAO_TROCA_DE_CHAVE {
+            options.remove(&key);
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {

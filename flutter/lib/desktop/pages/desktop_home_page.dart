@@ -98,6 +98,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (!isOutgoingOnly) buildPasswordBoard(context),
       // Infinity Remote: pede a chave da empresa enquanto o computador não está numa.
       if (!isOutgoingOnly) infinityAvisoDaChave(context, () => setState(() {})),
+      // Infinity Remote: avisa quando o cofre do SO está indisponível para o token do técnico.
+      infinityAvisoDoCofre(context, () => setState(() {})),
       // Infinity Remote: a empresa a que o computador está ligado, sempre à vista.
       if (!isOutgoingOnly) infinityLigadoA(context),
       FutureBuilder<Widget>(
@@ -709,9 +711,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       // Infinity Remote: o consentimento "acesso sem alguém aqui", uma vez, quando o
       // computador entra numa empresa.
       infinityTalvezPerguntarConsentimento();
-      // "Ligado a <empresa>" / aviso / erro: redesenha quando qualquer parte muda.
+      // "Ligado a <empresa>" / aviso / erro / cofre: redesenha quando qualquer parte muda.
       final ligadoA =
-          '${infinityComputadorNaEmpresa()}|${infinityEmpresa()}|${infinityTemChave()}|${infinityErro()}';
+          '${infinityComputadorNaEmpresa()}|${infinityEmpresa()}|${infinityTemChave()}|${infinityErro()}|${infinityCofreIndisponivel()}';
       if (ligadoA != _infinityLigadoA) {
         _infinityLigadoA = ligadoA;
         setState(() {});

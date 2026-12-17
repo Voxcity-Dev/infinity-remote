@@ -815,5 +815,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("infinity-erro-sem-conexao", "No se pudo contactar con Infinity ahora. Verifique la conexión a internet o haga clic en Intentar de nuevo."),
         ("infinity-erro-erro-servidor", "Infinity no respondió como se esperaba ahora. Inténtelo de nuevo en unos instantes."),
         ("infinity-erro-generico", "No se pudo vincular este equipo a Infinity ahora. Verifique la clave e inténtelo de nuevo."),
+        ("infinity-cofre-indisponivel-aviso", "El depósito de contraseñas del sistema no está disponible. Tu acceso de Infinity se guardó localmente en este equipo; activa el depósito del sistema para mayor protección."),
     ].iter().cloned().collect();
 }

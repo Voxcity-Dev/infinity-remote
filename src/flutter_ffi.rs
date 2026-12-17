@@ -1257,6 +1257,14 @@ pub fn main_handle_wayland_screencast_restore_token(_key: String, _value: String
         return "".to_owned();
     }
     #[cfg(target_os = "linux")]
+    if !crate::ipc::eh_chave_wayland_permitida(&_key) {
+        return if _value == "clear" {
+            "Failed to clear, invalid key.".to_owned()
+        } else {
+            "".to_owned()
+        };
+    }
+    #[cfg(target_os = "linux")]
     if _value == "get" {
         match crate::ipc::get_wayland_screencast_restore_token(_key) {
             Ok(v) => v,
