@@ -1480,35 +1480,76 @@ mod gravacao {
         > = Default::default();
     }
 
+    /// Indica se esta pasta pertence a uma conexão ainda ativa neste processo.
+    fn pasta_ativa(pasta: &str) -> bool {
+        GRAVADORES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(pasta)
+    }
+
     /// Guarda o gravador da empresa desta pasta, para o fim da conexão fechá-lo.
-    pub fn registrar_gravador(pasta: &str, gravador: &Gravador) {
-        let mut g = GRAVADORES.lock().unwrap();
-        let v = g.entry(pasta.to_owned()).or_default();
-        v.retain(|w| w.strong_count() > 0);
-        v.push(std::sync::Arc::downgrade(gravador));
+    /// Ao abrir o 1º gravador de uma pasta, registra a pasta na fila persistente em disco:
+    /// se o programa travar no meio da sessão, qualquer MP4 já fechado na pasta será
+    /// recuperado na próxima abertura.
+    pub fn registrar_gravador(rustdesk_id: &str, pasta: &str, gravador: &Gravador) {
+        let primeira = {
+            let mut g = GRAVADORES.lock().unwrap_or_else(|e| e.into_inner());
+            let primeira = !g.contains_key(pasta);
+            let v = g.entry(pasta.to_owned()).or_default();
+            v.retain(|w| w.strong_count() > 0);
+            v.push(std::sync::Arc::downgrade(gravador));
+            primeira
+        };
+        if primeira {
+            if let Err(e) = registrar_pasta_ativa(rustdesk_id, pasta) {
+                log::warn!(
+                    "Infinity: a pasta da gravação não entrou na fila ao abrir gravador: {}",
+                    e
+                );
+            }
+        }
     }
 
     /// Fim da conexão: fecha os gravadores desta pasta pelo mutex deles. A thread de vídeo do
     /// técnico pode ficar presa depois que a janela da sessão fecha (o upstream não a acorda),
     /// então não dá para esperar que ela troque o gravador: fechado aqui, o `.parcial.mp4`
     /// vira `.mp4`. Um quadro que chegue depois não grava (o gravador já é None).
+    ///
+    /// A chave `pasta` permanece marcada como ativa em `GRAVADORES` até `enviar_gravacao_ao_fim`
+    /// atualizar `proxima_em` (ou limpar a pasta vazia), evitando que `rodada_da_fila` escolha
+    /// arquivos prematuramente enquanto `drop(antigo)` ainda finaliza o MP4.
     pub fn fechar_gravadores(pasta: &str) {
-        let fracos = GRAVADORES.lock().unwrap().remove(pasta).unwrap_or_default();
+        let fracos = {
+            let mut g = GRAVADORES.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_mut(pasta).map(std::mem::take).unwrap_or_default()
+        };
         for w in fracos {
             if let Some(g) = w.upgrade() {
-                let antigo = g.lock().unwrap().take();
+                let antigo = g.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(antigo); // Drop do gravador: finaliza o MP4 e renomeia
             }
         }
     }
 
+    /// Libera a marca de pasta ativa em `GRAVADORES` (depois que `registrar_pasta` persistiu o
+    /// estado final da pasta na fila, ou em testes simulando novo processo após crash).
+    pub(super) fn desativar_pasta(pasta: &str) {
+        GRAVADORES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pasta);
+    }
+
     /// Fim da conexão: põe a gravação desta pasta na fila e acorda o envio, numa thread
-    /// própria (a do io_loop acaba). A pasta entra na fila já aqui, antes da thread: o técnico
-    /// pode fechar o programa antes de ela escolher o arquivo.
+    /// própria (a do io_loop acaba). A pasta entra na fila (ou tem o prazo atualizado) antes
+    /// de ser removida de `GRAVADORES` e antes da thread: evita corrida com `rodada_da_fila`
+    /// e garante persistência mesmo se o técnico fechar o programa logo em seguida.
     pub fn enviar_gravacao_ao_fim(rustdesk_id: String, pasta: String) {
         if let Err(e) = registrar_pasta(&rustdesk_id, &pasta) {
             log::warn!("Infinity: a pasta da gravação não entrou na fila: {}", e);
         }
+        desativar_pasta(&pasta);
         std::thread::spawn(move || {
             if let Err(e) = enfileirar_gravacao(&rustdesk_id, &pasta) {
                 log::warn!("Infinity: gravação não entrou na fila de envio: {}", e);
@@ -1599,17 +1640,30 @@ mod gravacao {
         }
     }
 
-    /// Põe a pasta na fila, ainda sem o arquivo escolhido. A vez dela só chega depois do prazo
-    /// de `enfileirar_gravacao`, que troca a pasta pelo arquivo; se o programa fechou antes, a
-    /// fila faz essa troca quando ele abrir.
+    /// Registra a pasta na fila em disco assim que o 1º gravador abre, ainda durante a sessão.
+    /// Enquanto a pasta estiver em `GRAVADORES`, `rodada_da_fila` e `acordar_fila` a ignoram;
+    /// em caso de crash, o próximo processo encontra `proxima_em` já vencido e recupera os MP4s.
+    fn registrar_pasta_ativa(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
+        let novo = pendente_novo(rustdesk_id, pasta, pasta.to_owned());
+        alterar_fila(|l| fila::adicionar(l, novo))
+    }
+
+    /// Põe a pasta na fila (ou atualiza o prazo de espera se já entrou ao abrir o 1º gravador),
+    /// ainda sem o arquivo escolhido. Se não restou nenhum MP4 nem `.parcial.mp4`, remove a
+    /// entrada pendente da pasta (quando existir) e tenta limpar o diretório vazio.
     fn registrar_pasta(rustdesk_id: &str, pasta: &str) -> ResultType<()> {
-        let (prontos, abertos) = arquivos(Path::new(pasta));
+        let dir = Path::new(pasta);
+        let (prontos, abertos) = arquivos(dir);
         if prontos.is_empty() && abertos == 0 {
+            std::fs::remove_dir(dir).ok(); // só se estiver vazia
+            if ler_fila().iter().any(|p| p.so_a_pasta() && p.pasta == pasta) {
+                return alterar_fila(|l| fila::trocar_pasta(l, pasta, None));
+            }
             return Ok(());
         }
         let mut novo = pendente_novo(rustdesk_id, pasta, pasta.to_owned());
         novo.proxima_em = novo.criado_em + ESPERA_FECHAR.as_secs() as i64 + 10;
-        alterar_fila(|l| fila::adicionar(l, novo))
+        alterar_fila(|l| fila::registrar_ou_atualizar_pasta(l, novo))
     }
 
     /// Espera os gravadores fecharem e põe o maior MP4 da pasta na fila.
@@ -1655,19 +1709,32 @@ mod gravacao {
         alterar_fila(|l| fila::trocar_pasta(l, pasta, Some(novo)))
     }
 
+    /// Calcula a próxima execução da fila ignorando pastas de sessões ainda ativas no processo.
+    pub(super) fn proxima_vez_inativos(
+        lista: &[fila::Pendente],
+        ativa: impl Fn(&str) -> bool,
+    ) -> Option<i64> {
+        let inativos: Vec<_> = lista
+            .iter()
+            .filter(|p| !(p.so_a_pasta() && ativa(&p.pasta)))
+            .cloned()
+            .collect();
+        fila::proxima_vez(&inativos)
+    }
+
     /// Roda a fila numa thread própria, se ainda não estiver rodando neste processo. A thread
-    /// dorme entre as rodadas e acaba quando a fila esvazia.
+    /// dorme entre as rodadas e acaba quando não há itens inativos pendentes.
     fn acordar_fila() {
         if TRABALHANDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         std::thread::spawn(|| loop {
             rodada_da_fila();
-            let proxima = fila::proxima_vez(&ler_fila());
+            let proxima = proxima_vez_inativos(&ler_fila(), pasta_ativa);
             let Some(proxima) = proxima else {
                 TRABALHANDO.store(false, std::sync::atomic::Ordering::SeqCst);
                 // Entrou alguém entre a leitura e o store: segue, se ninguém pegou a vez.
-                if ler_fila().is_empty()
+                if proxima_vez_inativos(&ler_fila(), pasta_ativa).is_none()
                     || TRABALHANDO.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
                     return;
@@ -1686,14 +1753,18 @@ mod gravacao {
         Ficar(fila::Pendente),
     }
 
-    fn rodada_da_fila() {
+    pub(super) fn rodada_da_fila() {
         let lista = ler_fila();
         if lista.is_empty() {
             return;
         }
         for p in lista.into_iter().filter(|p| fila::na_hora(p, agora())) {
             if p.so_a_pasta() {
-                // O programa fechou antes de escolher o arquivo; ele vai na próxima rodada.
+                // Sessão ainda ativa neste processo: aguarda o encerramento para escolher o arquivo.
+                if pasta_ativa(&p.pasta) {
+                    continue;
+                }
+                // O programa fechou ou travou antes de escolher o arquivo; ele vai na próxima rodada.
                 if let Err(e) = escolher_arquivo(&p.rustdesk_id, &p.pasta) {
                     log::warn!("Infinity: {}", e);
                 }
@@ -2216,6 +2287,108 @@ mod test {
         assert_eq!(fila[0].criado_em, 1_795_600_200);
 
         assert!(retomar("so-parcial", 1_795_600_300, &[("c.parcial.mp4", 30)]).is_empty());
+    }
+
+    /// Ao abrir o 1º gravador, a pasta já vai para a fila em disco. Enquanto a sessão segue
+    /// ativa (e durante `fechar_gravadores`), `rodada_da_fila` e `proxima_vez_inativos` ignoram
+    /// a pasta; em caso de crash (novo processo sem `GRAVADORES`), o MP4 já fechado é recuperado.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn pasta_entra_na_fila_ao_abrir_primeiro_gravador_e_resiste_a_crash() {
+        let pasta = pasta_de_teste("crash-meio", 1_795_600_400, &[("trecho1.mp4", 42)]);
+        let nome = pasta.to_string_lossy().to_string();
+        let na_fila = || -> Vec<_> { ler_fila().into_iter().filter(|p| p.pasta == nome).collect() };
+
+        let gravador: std::sync::Arc<std::sync::Mutex<Option<scrap::record::Recorder>>> =
+            Default::default();
+        registrar_gravador("900000001", &nome, &gravador);
+
+        // 1. Logo ao abrir o gravador, a pasta já está persistida na fila (so_a_pasta).
+        let logo = na_fila();
+        assert_eq!(logo.len(), 1);
+        assert!(logo[0].so_a_pasta());
+
+        // 2. Enquanto ativa (inclusive após fechar_gravadores e antes de enviar_gravacao_ao_fim),
+        //    não agenda acordar_fila (sem busy-loop) nem escolhe arquivo prematuramente.
+        assert_eq!(proxima_vez_inativos(&logo, |p| p == nome), None);
+        rodada_da_fila();
+        fechar_gravadores(&nome);
+        rodada_da_fila();
+        let durante = na_fila();
+        assert_eq!(durante.len(), 1);
+        assert!(
+            durante[0].so_a_pasta(),
+            "sessão ativa ou fechando gravadores não deve escolher arquivo prematuramente"
+        );
+
+        // 3. Simula crash: novo processo não tem a pasta em GRAVADORES e não chamou enviar_gravacao_ao_fim.
+        desativar_pasta(&nome);
+        assert_eq!(proxima_vez_inativos(&durante, |_| false), Some(0));
+        rodada_da_fila();
+        let recuperado = na_fila();
+        assert_eq!(recuperado.len(), 1);
+        assert!(
+            !recuperado[0].so_a_pasta(),
+            "após crash, a retomada deve promover o MP4 finalizado"
+        );
+        assert_eq!(
+            recuperado[0].arquivo,
+            pasta.join("trecho1.mp4").to_string_lossy()
+        );
+
+        alterar_fila(|l| l.retain(|p| p.pasta != nome)).unwrap();
+    }
+
+    /// Ciclo normal completo com arquivos (registrar_gravador -> fechar_gravadores -> enviar_gravacao_ao_fim):
+    /// atualiza `proxima_em` antes de liberar a pasta, preserva `criado_em` e não duplica entrada.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn ciclo_normal_atualiza_prazo_e_nao_duplica_pasta() {
+        let pasta = pasta_de_teste("normal-com-mp4", 1_795_600_450, &[("a.mp4", 10), ("b.mp4", 50)]);
+        let nome = pasta.to_string_lossy().to_string();
+        let na_fila = || -> Vec<_> { ler_fila().into_iter().filter(|p| p.pasta == nome).collect() };
+
+        let gravador: std::sync::Arc<std::sync::Mutex<Option<scrap::record::Recorder>>> =
+            Default::default();
+        registrar_gravador("900000001", &nome, &gravador);
+        let criado_inicial = na_fila()[0].criado_em;
+
+        fechar_gravadores(&nome);
+        enviar_gravacao_ao_fim("900000001".to_owned(), nome.clone());
+        let logo_apos_fim = na_fila();
+        assert_eq!(logo_apos_fim.len(), 1);
+        assert_eq!(logo_apos_fim[0].criado_em, criado_inicial);
+        assert!(logo_apos_fim[0].proxima_em > criado_inicial);
+
+        std::thread::sleep(Duration::from_secs(3));
+        let depois = na_fila();
+        assert_eq!(depois.len(), 1);
+        assert_eq!(depois[0].arquivo, pasta.join("b.mp4").to_string_lossy());
+        assert_eq!(depois[0].criado_em, criado_inicial);
+
+        alterar_fila(|l| l.retain(|p| p.pasta != nome)).unwrap();
+    }
+
+    /// No encerramento normal sem nenhum arquivo gerado (ex.: desconectou antes do 1º quadro),
+    /// a entrada pré-registrada ao abrir o gravador sai da fila sem deixar lixo.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn encerramento_normal_sem_arquivo_limpa_pasta_pre_registrada() {
+        let pasta = pasta_de_teste("vazia-fim", 1_795_600_500, &[]);
+        let nome = pasta.to_string_lossy().to_string();
+        let na_fila = || -> Vec<_> { ler_fila().into_iter().filter(|p| p.pasta == nome).collect() };
+
+        let gravador: std::sync::Arc<std::sync::Mutex<Option<scrap::record::Recorder>>> =
+            Default::default();
+        registrar_gravador("900000001", &nome, &gravador);
+        assert_eq!(na_fila().len(), 1);
+
+        fechar_gravadores(&nome);
+        enviar_gravacao_ao_fim("900000001".to_owned(), nome.clone());
+        assert!(
+            na_fila().is_empty(),
+            "pasta vazia deve sair da fila no encerramento normal"
+        );
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

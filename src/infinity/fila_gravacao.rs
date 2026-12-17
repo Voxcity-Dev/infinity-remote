@@ -115,6 +115,20 @@ pub fn adicionar(fila: &mut Vec<Pendente>, novo: Pendente) {
     }
 }
 
+/// Registra (ou atualiza o prazo de espera de) uma entrada só-da-pasta, mantendo `criado_em`
+/// original quando ela já foi registrada ao abrir o 1º gravador. Se já existir qualquer
+/// entrada promovida para a mesma `pasta`, não reinsere duplicata.
+pub fn registrar_ou_atualizar_pasta(fila: &mut Vec<Pendente>, novo: Pendente) {
+    if let Some(existente) = fila.iter_mut().find(|p| p.so_a_pasta() && p.pasta == novo.pasta) {
+        existente.proxima_em = novo.proxima_em;
+        return;
+    }
+    if fila.iter().any(|p| p.pasta == novo.pasta) {
+        return;
+    }
+    adicionar(fila, novo);
+}
+
 /// A pasta registrada ao fim da conexão dá lugar ao arquivo escolhido nela, ou sai (`None`:
 /// não havia MP4 pronto). O prazo da fila continua contando do registro.
 pub fn trocar_pasta(fila: &mut Vec<Pendente>, pasta: &str, escolhido: Option<Pendente>) {
@@ -229,5 +243,23 @@ mod test {
         assert!(ler("{oops").is_empty());
         let antigo = r#"[{"pasta":"p","arquivo":"a","rustdesk_id":"1","inicio":1,"criado_em":1}]"#;
         assert_eq!(ler(antigo)[0].tentativas, 0);
+    }
+
+    #[test]
+    fn registrar_ou_atualizar_pasta_preserva_criado_em_e_atualiza_prazo() {
+        let mut fila = Vec::new();
+        let mut ativa = pendente("/v/Infinity/900000001-1795600000");
+        ativa.criado_em = 100;
+        ativa.proxima_em = 0;
+        adicionar(&mut fila, ativa);
+
+        let mut fim = pendente("/v/Infinity/900000001-1795600000");
+        fim.criado_em = 500;
+        fim.proxima_em = 550;
+        registrar_ou_atualizar_pasta(&mut fila, fim);
+
+        assert_eq!(fila.len(), 1);
+        assert_eq!(fila[0].criado_em, 100);
+        assert_eq!(fila[0].proxima_em, 550);
     }
 }

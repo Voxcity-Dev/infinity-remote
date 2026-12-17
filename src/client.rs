@@ -1676,7 +1676,7 @@ impl VideoHandler {
             let infinity = pasta_infinity.is_some();
             self.recorder = Recorder::new(RecorderContext {
                 server: false,
-                id,
+                id: id.clone(),
                 dir: pasta_infinity
                     .clone()
                     .unwrap_or_else(|| crate::ui_interface::video_save_directory(false)),
@@ -1688,7 +1688,7 @@ impl VideoHandler {
             .map_or(Default::default(), |r| Arc::new(Mutex::new(Some(r))));
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(pasta) = pasta_infinity.as_deref() {
-                crate::infinity::registrar_gravador(pasta, &self.recorder);
+                crate::infinity::registrar_gravador(&id, pasta, &self.recorder);
             }
         } else {
             self.recorder = Default::default();
